@@ -73,11 +73,12 @@ Recorded and verified against current vendor documentation and live checks on **
 
 ---
 
-## 4. Day-0 Live Voice Test Result (Pending Owner Run)
+## 4. Day-0 Live Voice Test Result (Pending Owner Twilio Promo Upgrade)
 
-- **Status:** Pending — blocked on Twilio promo code / account upgrade, purchased Twilio number, and Render deployment.
+- **Status:** Render HTTPS + `wss://` WebSocket proxy check **passed** on 2026-12-10 against `https://paris-world-voice.onrender.com` (`GET /health` 200, `POST /voice-test/twiml` 403/200 signature enforcement, `wss://paris-world-voice.onrender.com/ws/voice-test` 403/accept `X-Twilio-Signature` enforcement and `setup` -> `text` round-trip).
+- **Live Twilio call:** Pending — waiting for Twilio $25 promo code upgrade, ConversationRelay terms acceptance, and purchased `TWILIO_PHONE_NUMBER` (`+2348162388084` ready as destination).
 - **Planned test command:** `python scripts/voice_test.py call --to +2348162388084`
 - **Chosen `VOICE_MODE`:** TBD (`multi` first, `dual` fallback)
 - **Chosen `TTS_VOICE`:** TBD (test `EXAVITQu4vr4xnSDxMaL-v4` first)
 - **Chosen `STT_MODEL`:** TBD (test `nova-3-general` first)
-- **Render WebSocket check:** Pending
+- **Render WebSocket check:** Proxy + `X-Twilio-Signature` `wss://` handshake **passed** (2026-12-10); live Twilio ConversationRelay call connection pending Twilio account upgrade.
