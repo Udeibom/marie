@@ -1,5 +1,4 @@
 import { FormEvent, useEffect, useId, useRef, useState } from "react";
-import { Check, Copy, PhoneCall, PhoneOff, RefreshCw } from "lucide-react";
 import {
   ApiError,
   type BrowserEvent,
@@ -83,9 +82,7 @@ export function LiveCompanion({
 
   const [copied, setCopied] = useState(false);
   const [pairingCode, setPairingCode] = useState<string | null>(null);
-  const [phase, setPhase] = useState<UiCallPhase>(() =>
-    mapStatusToPhase(currentCall?.status)
-  );
+  const [phase, setPhase] = useState<UiCallPhase>(() => mapStatusToPhase(currentCall?.status));
   const [connectedSeconds, setConnectedSeconds] = useState(0);
 
   // Sync initial call state from /api/calls/current
@@ -130,7 +127,7 @@ export function LiveCompanion({
   const validatePhoneValue = (value: string): string | null => {
     const trimmed = value.trim();
     if (!trimmed) {
-      return "Enter your phone number in international format, e.g. +2348012345678.";
+      return "Use E.164 format starting with + and country code, e.g. +2348012345678.";
     }
     if (!isValidE164(trimmed)) {
       return "Use E.164 format starting with + and country code, e.g. +2348012345678.";
@@ -157,7 +154,7 @@ export function LiveCompanion({
     const pErr = validatePhoneValue(phone);
     const cErr = consent
       ? null
-      : "Please confirm this is your number and that you agree to receive an AI-voiced call.";
+      : "Please confirm this is your number and that you consent to the call.";
 
     setPhoneError(pErr);
     setConsentError(cErr);
@@ -192,274 +189,389 @@ export function LiveCompanion({
     }
   };
 
-  const statusLabel = (() => {
+  const statusConfig = (() => {
     switch (phase) {
       case "calling":
-        return "Calling your phone…";
+        return {
+          label: "Calling your phone…",
+          pulse: true,
+          outerClass: "bg-warning",
+          innerClass: "bg-warning",
+          timerClass: "text-warning",
+          showRetry: false,
+        };
       case "ringing":
-        return "Ringing…";
+        return {
+          label: "Ringing…",
+          pulse: true,
+          outerClass: "bg-primary",
+          innerClass: "bg-primary",
+          timerClass: "text-primary",
+          showRetry: false,
+        };
       case "connected":
-        return "Connected with Marie";
+        return {
+          label: "Connected with Marie",
+          pulse: true,
+          outerClass: "bg-success",
+          innerClass: "bg-success",
+          timerClass: "text-success",
+          showRetry: false,
+        };
       case "ended":
-        return "Call ended";
+        return {
+          label: "Call ended",
+          pulse: false,
+          outerClass: "",
+          innerClass: "bg-outline",
+          timerClass: "text-on-surface-variant",
+          showRetry: false,
+        };
       case "busy":
-        return "Couldn't reach you (line busy)";
+        return {
+          label: "Couldn't reach you (line busy)",
+          pulse: false,
+          outerClass: "",
+          innerClass: "bg-error",
+          timerClass: "text-error",
+          showRetry: true,
+        };
       case "no-answer":
-        return "Couldn't reach you (no answer)";
+        return {
+          label: "Couldn't reach you (no answer)",
+          pulse: false,
+          outerClass: "",
+          innerClass: "bg-error",
+          timerClass: "text-error",
+          showRetry: true,
+        };
       case "failed":
-        return "Couldn't reach you (call failed)";
+        return {
+          label: "Couldn't reach you (call failed)",
+          pulse: false,
+          outerClass: "",
+          innerClass: "bg-error",
+          timerClass: "text-error",
+          showRetry: true,
+        };
       default:
-        return null;
+        return {
+          label: "Ready when you call",
+          pulse: false,
+          outerClass: "",
+          innerClass: "bg-outline",
+          timerClass: "text-on-surface-variant",
+          showRetry: false,
+        };
     }
   })();
 
-  const isFailurePhase = phase === "busy" || phase === "no-answer" || phase === "failed";
-  const showNumberPlaceholder =
-    !config?.marie_phone_e164 || config.marie_phone_e164.includes("X");
+  const showPairingCard = Boolean(pairingCode) && (phase === "calling" || phase === "ringing");
+  const showDuration =
+    phase === "connected" || (phase === "ended" && connectedSeconds > 0);
 
   return (
     <section
       id="call"
       aria-labelledby="call-heading"
-      className="rounded-2xl border border-cream-paris/15 bg-indigo-cobalt/85 p-6 sm:p-8 shadow-xl"
+      className="relative py-section border-b border-outline-variant/60 overflow-hidden"
     >
-      <div className="flex flex-wrap items-start justify-between gap-4 border-b border-cream-paris/10 pb-6">
-        <div>
-          <h2 id="call-heading" className="font-serif text-2xl sm:text-3xl font-semibold text-cream-paris">
-            Speak with Marie
-          </h2>
-          <p className="mt-1 text-sm text-cream-paris/75">
-            Call her directly or have her ring your phone.
-          </p>
-        </div>
-
-        <div className="rounded-xl border border-cream-paris/15 bg-indigo-paris/75 px-4 py-3">
-          <p className="text-xs uppercase tracking-wider text-cream-paris/65">
-            Marie&apos;s Paris-World number
-          </p>
-          <div className="mt-1 flex items-center gap-3">
-            <span className="font-mono text-base sm:text-lg font-medium text-amber-tungsten">
-              {showNumberPlaceholder
-                ? "Number pending setup"
-                : config?.marie_phone_display || config?.marie_phone_e164}
-            </span>
-            {!showNumberPlaceholder && (
-              <button
-                type="button"
-                onClick={handleCopyPhone}
-                aria-label="Copy Marie's phone number"
-                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-cream-paris/20 px-2.5 py-1 text-xs text-cream-paris hover:border-amber-tungsten hover:text-amber-tungsten"
-              >
-                {copied ? (
-                  <>
-                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                    Copied
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                    Copy
-                  </>
-                )}
-              </button>
-            )}
-          </div>
-        </div>
+      {/* Subtle Belleville street rain backdrop */}
+      <div className="absolute inset-0 z-0 opacity-20 pointer-events-none" aria-hidden="true">
+        <img
+          src="/images/belleville-street-rain.jpeg"
+          alt=""
+          className="w-full h-full object-cover"
+        />
+        <div className="absolute inset-0 bg-gradient-to-b from-surface via-surface/85 to-surface" />
       </div>
 
-      <div className="mt-6 grid gap-8 lg:grid-cols-2">
-        <form onSubmit={handleSubmit} noValidate className="space-y-5">
-          <div>
-            <label
-              htmlFor={phoneInputId}
-              className="block text-sm font-medium text-cream-paris"
-            >
-              Have Marie call me
-            </label>
-            <p id={phoneHintId} className="mt-1 text-xs text-cream-paris/70">
-              Enter your number in international E.164 format, e.g. +2348012345678.
-            </p>
-            <input
-              ref={phoneInputRef}
-              id={phoneInputId}
-              name="phone_number"
-              type="tel"
-              inputMode="tel"
-              autoComplete="tel"
-              placeholder="+2348012345678"
-              value={phone}
-              aria-invalid={phoneError ? "true" : "false"}
-              aria-describedby={phoneError ? `${phoneHintId} ${phoneErrorId}` : phoneHintId}
-              onChange={(e) => {
-                const next = e.target.value;
-                setPhone(next);
-                if (phoneTouched && phoneError) {
-                  setPhoneError(validatePhoneValue(next));
-                }
-              }}
-              onBlur={() => {
-                if (phone.trim()) {
-                  setPhoneTouched(true);
-                  setPhoneError(validatePhoneValue(phone));
-                }
-              }}
-              className="mt-2 block w-full min-h-[48px] rounded-lg border border-cream-paris/25 bg-indigo-paris/90 px-3.5 py-2.5 text-base text-cream-paris placeholder:text-cream-paris/40"
-            />
-            {phoneError && (
-              <p id={phoneErrorId} className="mt-1.5 text-sm text-red-300" role="alert">
-                {phoneError}
-              </p>
-            )}
-          </div>
-
-          <div className="flex items-start gap-3">
-            <input
-              ref={consentRef}
-              id={consentId}
-              name="consent"
-              type="checkbox"
-              checked={consent}
-              aria-invalid={consentError ? "true" : "false"}
-              aria-describedby={consentError ? consentErrorId : undefined}
-              onChange={(e) => {
-                setConsent(e.target.checked);
-                if (e.target.checked) setConsentError(null);
-              }}
-              className="mt-1 h-5 w-5 shrink-0 accent-amber-tungsten rounded"
-            />
-            <label htmlFor={consentId} className="text-sm leading-snug text-cream-paris/90">
-              This is my number and I agree to receive a call from an AI-voiced fictional character
-            </label>
-          </div>
-          {consentError && (
-            <p id={consentErrorId} className="text-sm text-red-300" role="alert">
-              {consentError}
-            </p>
-          )}
-
-          {submitError && (
-            <div
-              role="alert"
-              className="rounded-lg border border-red-400/35 bg-red-950/40 px-3.5 py-2.5 text-sm text-red-200"
-            >
-              {submitError}
-            </div>
-          )}
-
-          <button
-            type="submit"
-            disabled={submitting}
-            className="inline-flex min-h-[48px] w-full sm:w-auto items-center justify-center gap-2 rounded-lg bg-amber-tungsten px-5 py-3 text-sm font-semibold text-indigo-paris transition hover:brightness-105 disabled:opacity-60"
+      <div className="relative z-10 max-w-6xl mx-auto px-gutter-md sm:px-gutter-lg flex flex-col gap-gutter-xl">
+        <header className="flex flex-col gap-gutter-xs max-w-2xl">
+          <h2
+            id="call-heading"
+            className="font-headline text-headline-lg-mobile sm:text-headline-lg text-on-surface"
           >
-            <PhoneCall className="h-4 w-4" aria-hidden="true" />
-            {submitting ? "Requesting call…" : "Have Marie call me"}
-          </button>
-        </form>
+            Speak with Marie
+          </h2>
+          <p className="font-body text-body-lg text-on-surface-variant">
+            Call her directly or have her ring your phone.
+          </p>
+        </header>
 
-        <div className="flex flex-col justify-between gap-5 rounded-xl border border-cream-paris/10 bg-indigo-paris/60 p-5">
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold uppercase tracking-wider text-cream-paris/65">
-                Live Companion
-              </span>
+        {/* Split Studio Desk */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-lg items-start">
+          {/* Left Column: Direct Call + Have Marie call me Form */}
+          <div className="lg:col-span-5 flex flex-col gap-gutter-lg">
+            {/* Direct Call Card */}
+            <div className="bg-surface-container border border-outline-variant rounded p-gutter-lg flex flex-col gap-gutter-md shadow-lg">
+              <div className="flex items-center justify-between gap-gutter-sm">
+                <span className="font-label text-label-lg text-on-surface">
+                  Marie&apos;s Paris-World number
+                </span>
+                <span className="material-symbols-outlined text-[20px] text-primary" aria-hidden="true">
+                  call
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-gutter-sm bg-surface-container-lowest border border-outline-variant rounded-sm px-gutter-md py-3">
+                <span className="font-mono text-mono-md text-primary tabular-nums">
+                  {config?.marie_phone_display || "Not configured yet"}
+                </span>
+                {config?.marie_phone_e164 && (
+                  <button
+                    type="button"
+                    onClick={handleCopyPhone}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-surface-container-high text-on-surface border border-outline-variant font-label text-label-sm hover:bg-surface-bright transition-colors duration-state-change"
+                  >
+                    <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                      {copied ? "check" : "content_copy"}
+                    </span>
+                    <span>{copied ? "Copied" : "Copy"}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Outbound Call Form */}
+            <form
+              onSubmit={handleSubmit}
+              noValidate
+              className="bg-surface-container border border-outline-variant rounded p-gutter-lg flex flex-col gap-gutter-md shadow-lg"
+            >
+              <div className="flex flex-col gap-1">
+                <label htmlFor={phoneInputId} className="font-label text-label-lg text-on-surface">
+                  Have Marie call me
+                </label>
+                <p id={phoneHintId} className="font-body text-body-md text-on-surface-variant">
+                  Enter your number in international E.164 format, e.g. +2348012345678.
+                </p>
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <input
+                  ref={phoneInputRef}
+                  id={phoneInputId}
+                  type="tel"
+                  inputMode="tel"
+                  autoComplete="tel"
+                  value={phone}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setPhone(next);
+                    if (phoneTouched) {
+                      setPhoneError(validatePhoneValue(next));
+                    }
+                  }}
+                  onBlur={() => {
+                    setPhoneTouched(true);
+                    setPhoneError(validatePhoneValue(phone));
+                  }}
+                  placeholder="+2348012345678"
+                  aria-invalid={Boolean(phoneError)}
+                  aria-describedby={phoneError ? `${phoneHintId} ${phoneErrorId}` : phoneHintId}
+                  className="w-full rounded-sm bg-surface-container-lowest border border-outline-variant px-gutter-md py-3 font-mono text-mono-md text-on-surface placeholder:text-outline focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                />
+                {phoneError && (
+                  <p id={phoneErrorId} role="alert" className="font-label text-label-sm text-error">
+                    {phoneError}
+                  </p>
+                )}
+              </div>
+
+              {/* Required Consent Checkbox */}
+              <div className="flex flex-col gap-1">
+                <label className="flex items-start gap-gutter-sm cursor-pointer">
+                  <input
+                    ref={consentRef}
+                    id={consentId}
+                    type="checkbox"
+                    checked={consent}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setConsent(next);
+                      if (next) setConsentError(null);
+                    }}
+                    aria-invalid={Boolean(consentError)}
+                    aria-describedby={consentError ? consentErrorId : undefined}
+                    className="mt-1 h-4 w-4 rounded-sm bg-surface-container-lowest border border-outline-variant accent-primary shrink-0"
+                  />
+                  <span className="font-body text-body-md text-on-surface-variant">
+                    This is my number and I agree to receive a call from an AI-voiced fictional
+                    character
+                  </span>
+                </label>
+                {consentError && (
+                  <p id={consentErrorId} role="alert" className="font-label text-label-sm text-error">
+                    {consentError}
+                  </p>
+                )}
+              </div>
+
+              {/* Submission Alert Banner */}
+              {submitError && (
+                <div
+                  role="alert"
+                  className="bg-error-container/35 border border-error/50 rounded-sm p-gutter-md flex items-start justify-between gap-gutter-sm"
+                >
+                  <p className="font-body text-body-md text-error">{submitError}</p>
+                  <button
+                    type="button"
+                    onClick={() => setSubmitError(null)}
+                    aria-label="Dismiss error"
+                    className="text-error hover:text-on-surface shrink-0"
+                  >
+                    <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                      close
+                    </span>
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-3 rounded bg-primary text-on-primary font-label text-label-lg transition-colors duration-state-change hover:bg-primary-container disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+              >
+                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                  phone_in_talk
+                </span>
+                <span>{submitting ? "Requesting call…" : "Have Marie call me"}</span>
+              </button>
+            </form>
+          </div>
+
+          {/* Right Column: Live Companion Panel */}
+          <div className="lg:col-span-7 bg-surface-container border border-outline-variant rounded p-gutter-lg flex flex-col gap-gutter-lg shadow-lg">
+            {/* Header + Reconnecting Indicator */}
+            <div className="flex flex-wrap items-center justify-between gap-gutter-sm pb-gutter-md border-b border-outline-variant/60">
+              <div className="flex items-center gap-gutter-sm">
+                <span className="material-symbols-outlined text-[22px] text-primary" aria-hidden="true">
+                  graphic_eq
+                </span>
+                <h3 className="font-headline text-headline-md text-on-surface">Live Companion</h3>
+              </div>
+
               {connectionState === "reconnecting" && (
-                <span className="text-xs text-amber-tungsten" role="status">
-                  Reconnecting live updates…
+                <span
+                  role="status"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-surface-container-high border border-outline-variant font-label text-label-sm text-warning"
+                >
+                  <span className="w-2 h-2 rounded-full bg-warning inline-block" aria-hidden="true" />
+                  <span>Reconnecting live updates…</span>
                 </span>
               )}
             </div>
 
-            {pairingCode && phase !== "connected" && phase !== "ended" && (
-              <div
-                className="rounded-xl border border-amber-tungsten/40 bg-amber-tungsten/10 p-4 text-center"
-                role="status"
-              >
-                <p className="text-xs uppercase tracking-wider text-amber-tungsten">
-                  Pairing code
-                </p>
-                <p className="mt-1 font-serif text-4xl font-semibold tracking-[0.25em] text-cream-paris">
-                  {pairingCode}
-                </p>
-                <p className="mt-1.5 text-xs text-cream-paris/85">
-                  Answer the call and enter this code on your keypad
-                </p>
+            {/* 4-Digit Pairing Code Card */}
+            {showPairingCard && (
+              <div className="bg-surface-container-high border border-primary/40 rounded p-gutter-md flex flex-col sm:flex-row sm:items-center justify-between gap-gutter-md">
+                <div className="flex flex-col gap-1">
+                  <span className="font-label text-label-sm text-primary uppercase tracking-wider">
+                    Pairing code
+                  </span>
+                  <p className="font-body text-body-md text-on-surface-variant">
+                    Answer the call and enter this code on your keypad
+                  </p>
+                </div>
+                <div className="bg-surface-container-lowest border border-outline-variant rounded-sm px-gutter-lg py-2 text-center shrink-0">
+                  <span className="font-mono text-mono-lg-mobile sm:text-mono-lg text-primary tabular-nums">
+                    {pairingCode}
+                  </span>
+                </div>
               </div>
             )}
 
-            {statusLabel && (
-              <div className="flex items-center justify-between gap-3" role="status" aria-live="polite">
-                <div className="flex items-center gap-3">
-                  {phase === "connected" ? (
-                    <span
-                      className="orb-breathing inline-block h-5 w-5 rounded-full"
-                      aria-hidden="true"
-                    />
-                  ) : isFailurePhase ? (
-                    <PhoneOff className="h-5 w-5 text-red-300" aria-hidden="true" />
-                  ) : (
-                    <PhoneCall className="h-5 w-5 text-amber-tungsten" aria-hidden="true" />
-                  )}
-                  <div>
-                    <p className="text-sm font-medium text-cream-paris">{statusLabel}</p>
-                    {phase === "connected" && (
-                      <p className="text-xs text-cream-paris/65">
-                        Visual cue only — audio is on your phone ·{" "}
-                        <span className="font-mono tabular-nums">
-                          {formatDuration(connectedSeconds)}
-                        </span>
-                      </p>
+            {/* Live Call Status Indicator */}
+            <div
+              aria-live="polite"
+              className="bg-surface-container-low border border-outline-variant rounded p-gutter-md flex flex-col gap-gutter-sm"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-gutter-md">
+                <div className="flex items-center gap-gutter-md">
+                  <span className="relative flex h-4 w-4 items-center justify-center" aria-hidden="true">
+                    {statusConfig.pulse && (
+                      <span
+                        className={`animate-call-pulse absolute inline-flex h-full w-full rounded-full opacity-75 ${statusConfig.outerClass}`}
+                      />
                     )}
-                  </div>
+                    <span
+                      className={`relative inline-flex rounded-full h-2.5 w-2.5 ${statusConfig.innerClass}`}
+                    />
+                  </span>
+                  <span className="font-title text-title-lg text-on-surface">
+                    {statusConfig.label}
+                  </span>
                 </div>
 
-                {isFailurePhase && (
-                  <button
-                    type="button"
-                    onClick={() => phoneInputRef.current?.focus()}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-cream-paris/25 px-3 py-1.5 text-xs text-cream-paris hover:border-amber-tungsten"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                    Retry
-                  </button>
-                )}
-              </div>
-            )}
-
-            <div>
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-cream-paris/65">
-                Live French Notes
-              </h3>
-              {latestThreeNotes.length === 0 ? (
-                <p className="mt-2 text-sm text-cream-paris/60">
-                  When Marie shares a correction during your call, a card will appear here live.
-                </p>
-              ) : (
-                <ul className="mt-3 space-y-3">
-                  {latestThreeNotes.map((note) => (
-                    <li
-                      key={note.id}
-                      className="note-card-enter rounded-xl border border-amber-tungsten/25 bg-indigo-cobalt/90 p-3.5"
+                <div className="flex items-center gap-gutter-sm">
+                  {showDuration && (
+                    <span
+                      className={`font-mono text-mono-md tabular-nums ${statusConfig.timerClass}`}
                     >
-                      <p className="text-sm">
-                        <span className="line-through text-cream-paris/55" lang="fr">
-                          {note.mistake}
-                        </span>{" "}
-                        <span aria-hidden="true" className="text-amber-tungsten">
-                          →
-                        </span>{" "}
-                        <strong className="font-semibold text-amber-tungsten" lang="fr">
-                          {note.correction}
-                        </strong>
-                      </p>
-                      <p className="mt-1 text-xs text-cream-paris/85">{note.explanation}</p>
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {liveNotes.length > 3 && (
-                <p className="mt-2 text-xs text-cream-paris/65">
-                  Showing latest 3 notes — earlier ones are saved in My French Notebook below.
+                      {formatDuration(connectedSeconds)}
+                    </span>
+                  )}
+                  {statusConfig.showRetry && (
+                    <button
+                      type="button"
+                      onClick={() => phoneInputRef.current?.focus()}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-primary text-on-primary font-label text-label-sm hover:bg-primary-container transition-colors duration-state-change"
+                    >
+                      <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                        refresh
+                      </span>
+                      <span>Retry</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {phase === "connected" && (
+                <p className="font-label text-label-sm text-on-surface-variant">
+                  Visual indicator only — audio is on your phone
                 </p>
+              )}
+            </div>
+
+            {/* Live French Notes Feed */}
+            <div className="flex flex-col gap-gutter-md">
+              <div className="flex items-center justify-between gap-gutter-sm">
+                <h4 className="font-title text-title-md text-on-surface">Live French Notes</h4>
+              </div>
+
+              {latestThreeNotes.length === 0 ? (
+                <div className="bg-surface-container-low border border-dashed border-outline-variant rounded p-gutter-lg text-center">
+                  <p className="font-body text-body-md text-on-surface-variant">
+                    When Marie shares a correction during your call, a card will appear here live.
+                  </p>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-gutter-sm">
+                  {latestThreeNotes.map((note, idx) => (
+                    <article
+                      key={note.id || `${note.correction}-${idx}`}
+                      className="bg-surface-container-low border border-outline-variant rounded p-gutter-md flex flex-col gap-1"
+                    >
+                      <p className="font-title text-title-md text-on-surface">
+                        <span className="line-through text-outline">{note.mistake}</span>
+                        <span className="mx-1.5 text-on-surface-variant" aria-hidden="true">
+                          →
+                        </span>
+                        <span className="text-primary">{note.correction}</span>
+                      </p>
+                      <p className="font-body text-body-md text-on-surface-variant">
+                        {note.explanation}
+                      </p>
+                    </article>
+                  ))}
+
+                  {liveNotes.length > 3 && (
+                    <p className="font-label text-label-sm text-secondary pt-1">
+                      Showing latest 3 notes — earlier ones are saved in My French Notebook below.
+                    </p>
+                  )}
+                </div>
               )}
             </div>
           </div>

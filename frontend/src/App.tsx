@@ -52,10 +52,7 @@ export function App() {
 
   const loadPrivateData = useCallback(async () => {
     try {
-      const [notesResp, callResp] = await Promise.all([
-        fetchMyNotes(),
-        fetchCurrentCall(),
-      ]);
+      const [notesResp, callResp] = await Promise.all([fetchMyNotes(), fetchCurrentCall()]);
       setNotes(notesResp.notes);
       setCurrentCall(callResp);
     } catch {
@@ -138,38 +135,51 @@ export function App() {
   };
 
   return (
-    <div className="min-h-screen bg-indigo-paris text-cream-paris flex flex-col">
+    <div className="min-h-screen bg-surface text-on-surface font-body flex flex-col">
       <a
         href="#main-content"
-        className="visually-hidden fixed left-3 top-3 z-50 rounded-md bg-amber-tungsten px-3 py-2 text-sm font-semibold text-indigo-paris"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[60] rounded bg-primary px-3 py-2 font-label text-label-lg text-on-primary shadow-lg"
       >
         Skip to content
       </a>
 
-      <header className="sticky top-0 z-30 border-b border-cream-paris/10 bg-indigo-paris/85 backdrop-blur-md">
-        <div className="mx-auto flex max-w-5xl items-center justify-between px-4 py-3.5 sm:px-6">
-          <a href="#window" className="font-serif text-lg sm:text-xl font-semibold text-cream-paris">
-            Paris-World
+      {/* Sticky Top Header */}
+      <header className="sticky top-0 z-50 bg-surface-container-lowest/90 border-b border-outline-variant/70 backdrop-blur-md">
+        <div className="max-w-6xl mx-auto px-gutter-md sm:px-gutter-lg py-3 flex items-center justify-between gap-gutter-md">
+          <a
+            href="#paris"
+            className="inline-flex items-center gap-gutter-sm group focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary rounded-sm"
+          >
+            <span className="w-2.5 h-2.5 rounded-full bg-primary inline-block" aria-hidden="true" />
+            <span className="font-headline text-title-lg text-on-surface tracking-tight">
+              Paris-World
+            </span>
           </a>
-          <nav aria-label="Primary" className="flex items-center gap-4 sm:gap-6 text-sm text-cream-paris/80">
-            <a href="#window" className="hover:text-amber-tungsten">
+
+          <nav aria-label="Primary sections" className="flex items-center gap-gutter-sm sm:gap-gutter-lg">
+            <a
+              href="#paris"
+              className="font-label text-label-lg text-on-surface-variant hover:text-primary transition-colors duration-state-change px-2 py-1 rounded-sm"
+            >
               Paris
             </a>
-            <a href="#call" className="hover:text-amber-tungsten">
+            <a
+              href="#call"
+              className="font-label text-label-lg text-on-surface-variant hover:text-primary transition-colors duration-state-change px-2 py-1 rounded-sm"
+            >
               Call Marie
             </a>
-            <a href="#archive" className="hover:text-amber-tungsten">
+            <a
+              href="#notebook"
+              className="font-label text-label-lg text-on-surface-variant hover:text-primary transition-colors duration-state-change px-2 py-1 rounded-sm"
+            >
               Notebook
             </a>
           </nav>
         </div>
       </header>
 
-      <main
-        id="main-content"
-        tabIndex={-1}
-        className="mx-auto w-full max-w-5xl flex-1 space-y-8 px-4 py-6 sm:px-6 sm:py-10"
-      >
+      <main id="main-content" tabIndex={-1} className="w-full flex-1 focus:outline-none">
         <ParisWindow
           status={status}
           loading={statusLoading}
@@ -193,52 +203,55 @@ export function App() {
           onResetMemory={handleResetMemory}
         />
 
-        <section
-          id="privacy"
-          aria-labelledby="privacy-heading"
-          className="rounded-2xl border border-cream-paris/10 bg-indigo-cobalt/50 p-5 sm:p-6 text-xs sm:text-sm text-cream-paris/75"
-        >
-          <h2 id="privacy-heading" className="font-serif text-base font-semibold text-cream-paris">
-            Privacy &amp; AI Disclosure
-          </h2>
-          <p className="mt-1.5 leading-relaxed">
-            Paris-World is an interactive fiction powered by AI. Voice calls are routed via
-            Twilio ConversationRelay (Deepgram speech recognition and ElevenLabs voice synthesis),
-            responses are generated with Google Gemini, and only your chosen name, city, French
-            level, short non-sensitive facts, call summaries, and French notes are stored in
-            Supabase—no audio recordings or full transcripts are saved.
-          </p>
+        {/* Privacy Notice & Footer */}
+        <section id="privacy" aria-labelledby="privacy-heading" className="py-section bg-surface">
+          <div className="max-w-5xl mx-auto px-gutter-md sm:px-gutter-lg flex flex-col gap-gutter-xl">
+            <div className="bg-surface-container-low border border-outline-variant rounded p-gutter-lg flex flex-col gap-gutter-sm">
+              <h2 id="privacy-heading" className="font-headline text-headline-md text-on-surface">
+                Privacy &amp; AI Disclosure
+              </h2>
+              <p className="font-body text-body-md text-on-surface-variant text-pretty max-w-prose">
+                Paris-World is an AI-powered interactive fiction; voice calls route through Twilio
+                ConversationRelay (Deepgram speech recognition + ElevenLabs voice), replies use
+                Google Gemini, and only name, city, French level, short non-sensitive facts, call
+                summaries, and French notes are stored in Supabase (no audio recordings or full
+                transcripts saved).
+              </p>
+            </div>
+
+            <footer className="flex flex-wrap items-center justify-between gap-gutter-md pt-gutter-md border-t border-outline-variant/60">
+              <p className="font-label text-label-sm text-outline">
+                Paris-World is an interactive fiction powered by AI.
+              </p>
+              <div className="flex flex-wrap items-center gap-gutter-md font-label text-label-sm">
+                <a
+                  href="#privacy"
+                  className="text-on-surface-variant hover:text-primary transition-colors"
+                >
+                  Privacy
+                </a>
+                <a
+                  href="https://github.com/Udeibom/marie/blob/main/LICENSE"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-on-surface-variant hover:text-primary transition-colors"
+                >
+                  MIT License
+                </a>
+                <a
+                  href="https://github.com/Udeibom/marie"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-on-surface-variant hover:text-primary transition-colors"
+                >
+                  GitHub
+                </a>
+              </div>
+            </footer>
+          </div>
         </section>
       </main>
-
-      <footer className="border-t border-cream-paris/10 py-6 text-xs text-cream-paris/65">
-        <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-4 px-4 sm:px-6">
-          <p>Paris-World is an interactive fiction powered by AI.</p>
-          <div className="flex items-center gap-4">
-            <a href="#privacy" className="hover:text-amber-tungsten">
-              Privacy
-            </a>
-            <a
-              href="https://github.com/Udeibom/marie/blob/main/LICENSE"
-              target="_blank"
-              rel="noreferrer"
-              className="hover:text-amber-tungsten"
-            >
-              MIT License
-            </a>
-            <a
-              href="https://github.com/Udeibom/marie"
-              target="_blank"
-              rel="noreferrer"
-              className="hover:text-amber-tungsten"
-            >
-              GitHub
-            </a>
-          </div>
-        </div>
-      </footer>
     </div>
   );
 }
-
 export default App;

@@ -1,5 +1,4 @@
 import { KeyboardEvent, useRef, useState } from "react";
-import { BookOpen, Brain, Sparkles, Trash2, Volume2 } from "lucide-react";
 import type { CallerProfile, DailyPulse, FrenchNote } from "../lib/api";
 
 interface ArchiveDrawerProps {
@@ -108,269 +107,304 @@ export function ArchiveDrawer({
   };
 
   const groupedNotes = groupNotesByDate(notes);
+  const oldestFirstJournal = [...journal].sort((a, b) =>
+    a.paris_date.localeCompare(b.paris_date)
+  );
 
   return (
     <section
-      id="archive"
+      id="notebook"
       aria-labelledby="archive-heading"
-      className="rounded-2xl border border-cream-paris/15 bg-indigo-cobalt/85 p-6 sm:p-8 shadow-xl"
+      className="py-section border-b border-outline-variant/60 bg-surface-container-lowest"
     >
-      <h2 id="archive-heading" className="font-serif text-2xl sm:text-3xl font-semibold text-cream-paris">
-        Notebook &amp; Memory
-      </h2>
+      <div className="max-w-5xl mx-auto px-gutter-md sm:px-gutter-lg flex flex-col gap-gutter-xl">
+        <header className="flex flex-col gap-gutter-xs">
+          <h2
+            id="archive-heading"
+            className="font-headline text-headline-lg-mobile sm:text-headline-lg text-on-surface"
+          >
+            Notebook &amp; Memory
+          </h2>
+          <p className="font-body text-body-md text-on-surface-variant">
+            Your French corrections, what Marie remembers from your calls, and her daily journal
+            from the 20e.
+          </p>
+        </header>
 
-      <div
-        role="tablist"
-        aria-label="Marie's Archive"
-        className="mt-5 flex overflow-x-auto border-b border-cream-paris/15 gap-2"
-      >
-        {TABS.map((tab, idx) => {
-          const selected = activeTab === tab.key;
-          return (
-            <button
-              key={tab.key}
-              ref={(el) => {
-                tabRefs.current[idx] = el;
-              }}
-              id={`tab-${tab.key}`}
-              type="button"
-              role="tab"
-              aria-selected={selected}
-              tabIndex={selected ? 0 : -1}
-              onClick={() => setActiveTab(tab.key)}
-              onKeyDown={(e) => handleTabKeyDown(idx, e)}
-              className={`relative shrink-0 px-4 py-3 text-sm font-medium transition whitespace-nowrap ${
-                selected ? "text-amber-tungsten" : "text-cream-paris/70 hover:text-cream-paris"
-              }`}
-            >
-              {tab.label}
-              {selected && (
-                <span
-                  aria-hidden="true"
-                  className="absolute inset-x-0 bottom-0 border-b-2 border-amber-tungsten"
-                />
-              )}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Tab 1: My French Notebook */}
-      <div
-        role="tabpanel"
-        aria-labelledby="tab-notebook"
-        hidden={activeTab !== "notebook"}
-        className="pt-6"
-      >
-        {groupedNotes.length === 0 ? (
-          <div className="rounded-xl border border-cream-paris/10 bg-indigo-paris/50 p-6 text-sm text-cream-paris/75">
-            <BookOpen className="mb-2 h-5 w-5 text-amber-tungsten" aria-hidden="true" />
-            <p>
-              No French notes yet. Ask Marie to call you and verify the pairing code—any
-              corrections she teaches during your calls will appear here.
-            </p>
+        {/* 3-Tab Component */}
+        <div className="flex flex-col gap-gutter-lg">
+          <div
+            role="tablist"
+            aria-label="Notebook and memory sections"
+            className="flex flex-wrap gap-gutter-sm border-b border-outline-variant pb-gutter-sm"
+          >
+            {TABS.map((tab, idx) => {
+              const selected = activeTab === tab.key;
+              return (
+                <button
+                  key={tab.key}
+                  ref={(el) => {
+                    tabRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  role="tab"
+                  id={`tab-${tab.key}`}
+                  aria-selected={selected}
+                  aria-controls={`panel-${tab.key}`}
+                  tabIndex={selected ? 0 : -1}
+                  onClick={() => setActiveTab(tab.key)}
+                  onKeyDown={(e) => handleTabKeyDown(idx, e)}
+                  className={
+                    selected
+                      ? "px-gutter-md py-2 rounded bg-primary text-on-primary font-label text-label-lg transition-colors duration-state-change"
+                      : "px-gutter-md py-2 rounded bg-surface-container-high text-on-surface-variant hover:text-on-surface font-label text-label-lg transition-colors duration-state-change"
+                  }
+                >
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
           </div>
-        ) : (
-          <div className="space-y-6">
-            {groupedNotes.map(([day, dayNotes]) => (
-              <div key={day}>
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-amber-tungsten">
-                  {day}
-                </h3>
-                <ul className="mt-3 space-y-3">
-                  {dayNotes.map((note) => (
-                    <li
-                      key={note.id}
-                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-cream-paris/12 bg-indigo-paris/65 p-4"
-                    >
-                      <div>
-                        <p className="text-base">
-                          <span className="line-through text-cream-paris/55" lang="fr">
-                            {note.mistake}
-                          </span>{" "}
-                          <span aria-hidden="true" className="text-amber-tungsten">
-                            →
-                          </span>{" "}
-                          <strong className="font-semibold text-amber-tungsten" lang="fr">
-                            {note.correction}
-                          </strong>
-                        </p>
-                        <p className="mt-1 text-sm text-cream-paris/80">{note.explanation}</p>
-                      </div>
 
-                      {canSpeakFrench && (
-                        <button
-                          type="button"
-                          onClick={() => speakFrench(note.correction)}
-                          aria-label={`Listen to ${note.correction}`}
-                          className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 self-start sm:self-center rounded-lg border border-cream-paris/20 px-3 py-1.5 text-xs font-medium text-cream-paris hover:border-amber-tungsten hover:text-amber-tungsten"
-                        >
-                          <Volume2 className="h-4 w-4" aria-hidden="true" />
-                          Listen
-                        </button>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Tab 2: What Marie remembers */}
-      <div
-        role="tabpanel"
-        aria-labelledby="tab-memory"
-        hidden={activeTab !== "memory"}
-        className="pt-6"
-      >
-        {!hasVerifiedCall || !profile ? (
-          <div className="rounded-xl border border-cream-paris/10 bg-indigo-paris/50 p-6 text-sm text-cream-paris/75">
-            <Brain className="mb-2 h-5 w-5 text-amber-tungsten" aria-hidden="true" />
-            <p>Have Marie call you once and your notebook will appear here.</p>
-          </div>
-        ) : (
-          <div className="space-y-6">
-            <dl className="grid gap-4 sm:grid-cols-3 rounded-xl border border-cream-paris/12 bg-indigo-paris/65 p-4">
-              <div>
-                <dt className="text-xs uppercase tracking-wider text-cream-paris/60">Name</dt>
-                <dd className="mt-1 text-sm font-medium text-cream-paris">
-                  {profile.name || "Not shared yet"}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-xs uppercase tracking-wider text-cream-paris/60">City</dt>
-                <dd className="mt-1 text-sm font-medium text-cream-paris">
-                  {profile.city || "Not shared yet"}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-xs uppercase tracking-wider text-cream-paris/60">
-                  French level
-                </dt>
-                <dd className="mt-1 text-sm font-medium capitalize text-amber-tungsten">
-                  {profile.french_level}
-                </dd>
-              </div>
-            </dl>
-
-            <div>
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-cream-paris/65">
-                Life facts
-              </h3>
-              {profile.life_facts.length === 0 ? (
-                <p className="mt-2 text-sm text-cream-paris/65">No saved facts yet.</p>
-              ) : (
-                <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-cream-paris/90">
-                  {profile.life_facts.map((fact) => (
-                    <li key={fact}>{fact}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-
-            <div>
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-cream-paris/65">
-                Recent call summaries
-              </h3>
-              {profile.calls.length === 0 ? (
-                <p className="mt-2 text-sm text-cream-paris/65">No saved summaries yet.</p>
-              ) : (
-                <ul className="mt-2 space-y-2.5">
-                  {profile.calls.map((call, idx) => (
-                    <li
-                      key={`${call.date}-${idx}`}
-                      className="rounded-lg border border-cream-paris/10 bg-indigo-paris/50 p-3 text-sm"
-                    >
-                      <span className="block text-xs text-amber-tungsten">
-                        {call.date.slice(0, 10)}
-                      </span>
-                      <span className="mt-1 block text-cream-paris/90">{call.summary}</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-
-            <div className="pt-2">
-              <button
-                type="button"
-                onClick={openResetDialog}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-red-400/40 px-4 py-2 text-sm font-medium text-red-200 hover:bg-red-950/50"
-              >
-                <Trash2 className="h-4 w-4" aria-hidden="true" />
-                Reset what Marie remembers
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Tab 3: Marie's stories */}
-      <div
-        role="tabpanel"
-        aria-labelledby="tab-stories"
-        hidden={activeTab !== "stories"}
-        className="pt-6"
-      >
-        {journal.length === 0 ? (
-          <div className="rounded-xl border border-cream-paris/10 bg-indigo-paris/50 p-6 text-sm text-cream-paris/75">
-            <Sparkles className="mb-2 h-5 w-5 text-amber-tungsten" aria-hidden="true" />
-            <p>Marie&apos;s daily Paris journal entries will appear here soon.</p>
-          </div>
-        ) : (
-          <ol className="space-y-4">
-            {journal.map((entry) => (
-              <li
-                key={entry.paris_date}
-                className="rounded-xl border border-cream-paris/12 bg-indigo-paris/65 p-4"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <time
-                    dateTime={entry.paris_date}
-                    className="text-xs font-semibold uppercase tracking-wider text-amber-tungsten"
-                  >
-                    {entry.paris_date}
-                  </time>
-                  {entry.book_progress && (
-                    <span className="text-xs text-cream-paris/60">{entry.book_progress}</span>
-                  )}
-                </div>
-                <p className="mt-2 font-serif text-base leading-relaxed text-cream-paris">
-                  {entry.journal_post}
+          {/* TAB 1: My French Notebook */}
+          <div
+            role="tabpanel"
+            id="panel-notebook"
+            aria-labelledby="tab-notebook"
+            tabIndex={0}
+            hidden={activeTab !== "notebook"}
+            className="flex flex-col gap-gutter-lg"
+          >
+            {groupedNotes.length === 0 ? (
+              <div className="bg-surface-container border border-dashed border-outline-variant rounded p-gutter-xl text-center">
+                <p className="font-body text-body-lg text-on-surface-variant max-w-lg mx-auto">
+                  No French notes yet. Ask Marie to call you and verify the pairing code—any
+                  corrections she teaches during your calls will appear here.
                 </p>
-              </li>
-            ))}
-          </ol>
-        )}
+              </div>
+            ) : (
+              <div className="flex flex-col gap-gutter-xl">
+                {groupedNotes.map(([dateKey, dayNotes]) => (
+                  <div key={dateKey} className="flex flex-col gap-gutter-md">
+                    <h3 className="font-mono text-mono-sm text-secondary uppercase tracking-wider border-b border-outline-variant/50 pb-1">
+                      {dateKey}
+                    </h3>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-gutter-md items-stretch">
+                      {dayNotes.map((note, idx) => (
+                        <article
+                          key={note.id || `${dateKey}-${idx}`}
+                          className="h-full bg-surface-container border border-outline-variant rounded p-gutter-lg flex flex-col justify-between gap-gutter-md"
+                        >
+                          <div className="flex flex-col gap-gutter-xs">
+                            <h4 className="font-title text-title-md text-on-surface">
+                              <span className="line-through text-outline">{note.mistake}</span>{" "}
+                              <span aria-hidden="true">→</span>{" "}
+                              <span className="text-primary">{note.correction}</span>
+                            </h4>
+                            <p className="font-body text-body-md text-on-surface-variant">
+                              {note.explanation}
+                            </p>
+                          </div>
+                          {canSpeakFrench && (
+                            <footer className="flex items-center justify-end pt-gutter-sm border-t border-outline-variant/50">
+                              <button
+                                type="button"
+                                onClick={() => speakFrench(note.correction)}
+                                className="inline-flex items-center gap-gutter-xs px-gutter-md py-1.5 rounded bg-surface-container-high text-primary border border-outline-variant font-label text-label-sm hover:bg-surface-bright transition-colors duration-state-change"
+                              >
+                                <span
+                                  className="material-symbols-outlined text-[16px]"
+                                  aria-hidden="true"
+                                >
+                                  volume_up
+                                </span>
+                                <span>Listen</span>
+                              </button>
+                            </footer>
+                          )}
+                        </article>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* TAB 2: What Marie remembers */}
+          <div
+            role="tabpanel"
+            id="panel-memory"
+            aria-labelledby="tab-memory"
+            tabIndex={0}
+            hidden={activeTab !== "memory"}
+            className="flex flex-col gap-gutter-lg"
+          >
+            {!hasVerifiedCall || !profile ? (
+              <div className="bg-surface-container border border-dashed border-outline-variant rounded p-gutter-xl text-center">
+                <p className="font-body text-body-lg text-on-surface-variant max-w-lg mx-auto">
+                  Have Marie call you once and your notebook will appear here.
+                </p>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-gutter-lg">
+                {/* Profile Details Grid */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-gutter-md">
+                  <div className="bg-surface-container border border-outline-variant rounded p-gutter-md flex flex-col gap-1">
+                    <span className="font-label text-label-sm text-outline">Name</span>
+                    <span className="font-title text-title-md text-on-surface">
+                      {profile.name || "Not shared yet"}
+                    </span>
+                  </div>
+                  <div className="bg-surface-container border border-outline-variant rounded p-gutter-md flex flex-col gap-1">
+                    <span className="font-label text-label-sm text-outline">City</span>
+                    <span className="font-title text-title-md text-on-surface">
+                      {profile.city || "Not shared yet"}
+                    </span>
+                  </div>
+                  <div className="bg-surface-container border border-outline-variant rounded p-gutter-md flex flex-col gap-1">
+                    <span className="font-label text-label-sm text-outline">French level</span>
+                    <span className="font-title text-title-md text-primary capitalize">
+                      {profile.french_level}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Life Facts & Call Summaries */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-gutter-lg">
+                  <div className="bg-surface-container border border-outline-variant rounded p-gutter-lg flex flex-col gap-gutter-md">
+                    <h3 className="font-title text-title-lg text-on-surface">Life facts</h3>
+                    {profile.life_facts.length === 0 ? (
+                      <p className="font-body text-body-md text-on-surface-variant">
+                        No personal facts saved yet.
+                      </p>
+                    ) : (
+                      <ul className="flex flex-col gap-gutter-sm font-body text-body-md text-on-surface-variant list-disc pl-5">
+                        {profile.life_facts.map((fact, idx) => (
+                          <li key={`${fact}-${idx}`}>{fact}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+
+                  <div className="bg-surface-container border border-outline-variant rounded p-gutter-lg flex flex-col gap-gutter-md">
+                    <h3 className="font-title text-title-lg text-on-surface">
+                      Recent call summaries
+                    </h3>
+                    {profile.calls.length === 0 ? (
+                      <p className="font-body text-body-md text-on-surface-variant">
+                        No call summaries saved yet.
+                      </p>
+                    ) : (
+                      <ul className="flex flex-col gap-gutter-md">
+                        {profile.calls.map((call, idx) => (
+                          <li
+                            key={`${call.date}-${idx}`}
+                            className="flex flex-col gap-1 border-b border-outline-variant/50 pb-gutter-sm last:border-b-0 last:pb-0"
+                          >
+                            <span className="font-mono text-mono-sm text-secondary">
+                              {call.date.slice(0, 10)}
+                            </span>
+                            <p className="font-body text-body-md text-on-surface-variant">
+                              {call.summary}
+                            </p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+
+                {/* Destructive Reset Action */}
+                <div className="flex flex-wrap items-center justify-between gap-gutter-md bg-surface-container-low border border-error/30 rounded p-gutter-md">
+                  <p className="font-body text-body-md text-on-surface-variant">
+                    Want a clean slate? You can erase everything Marie has saved from your calls.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={openResetDialog}
+                    className="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-2 rounded bg-error-container text-on-error-container border border-error/40 font-label text-label-lg hover:bg-error hover:text-on-error transition-colors duration-state-change"
+                  >
+                    <span>Reset what Marie remembers</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* TAB 3: Marie's stories */}
+          <div
+            role="tabpanel"
+            id="panel-stories"
+            aria-labelledby="tab-stories"
+            tabIndex={0}
+            hidden={activeTab !== "stories"}
+            className="flex flex-col gap-gutter-lg"
+          >
+            {oldestFirstJournal.length === 0 ? (
+              <div className="bg-surface-container border border-dashed border-outline-variant rounded p-gutter-xl text-center">
+                <p className="font-body text-body-lg text-on-surface-variant">
+                  No journal entries yet.
+                </p>
+              </div>
+            ) : (
+              <ol className="flex flex-col gap-gutter-md">
+                {oldestFirstJournal.map((entry) => (
+                  <li key={entry.paris_date}>
+                    <article className="bg-surface-container border border-outline-variant rounded p-gutter-lg flex flex-col gap-gutter-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono text-mono-sm text-secondary">
+                          {entry.paris_date}
+                        </span>
+                        <span className="font-label text-label-sm text-outline">
+                          {entry.book_progress}
+                        </span>
+                      </div>
+                      <p className="font-body text-body-lg text-on-surface text-pretty">
+                        {entry.journal_post}
+                      </p>
+                    </article>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </div>
+        </div>
       </div>
 
-      {/* Native confirmation modal for Reset */}
+      {/* Native Reset Confirmation Modal */}
       <dialog
         ref={dialogRef}
+        role="alertdialog"
         aria-labelledby="reset-dialog-title"
-        className="w-full max-w-md rounded-2xl border border-cream-paris/20 bg-indigo-cobalt p-6 text-cream-paris shadow-2xl"
+        aria-describedby="reset-dialog-body"
+        className="reset-dialog bg-surface-container text-on-surface border border-error/40 rounded p-gutter-lg max-w-md w-[calc(100%-2rem)] shadow-2xl"
       >
-        <h1 id="reset-dialog-title" className="font-serif text-xl font-semibold">
-          Reset what Marie remembers?
-        </h1>
-        <p className="mt-2 text-sm text-cream-paris/80">
-          This permanently deletes your saved French notes, call summaries, and personal facts
-          from Marie&apos;s memory.
-        </p>
-        {resetError && (
-          <p className="mt-3 text-sm text-red-300" role="alert">
-            {resetError}
+        <header className="mb-gutter-sm">
+          <h2 id="reset-dialog-title" className="font-headline text-headline-md text-on-surface">
+            Reset what Marie remembers?
+          </h2>
+        </header>
+
+        <div id="reset-dialog-body" className="mb-gutter-lg flex flex-col gap-gutter-sm">
+          <p className="font-body text-body-md text-on-surface-variant">
+            This permanently deletes your saved French notes, call summaries, and personal facts
+            from Marie&apos;s memory.
           </p>
-        )}
-        <div className="mt-6 flex flex-wrap justify-end gap-3">
+          {resetError && (
+            <p role="alert" className="font-label text-label-sm text-error">
+              {resetError}
+            </p>
+          )}
+        </div>
+
+        <footer className="flex flex-wrap justify-end gap-gutter-sm">
           <button
             type="button"
             autoFocus
             disabled={resetting}
             onClick={closeResetDialog}
-            className="min-h-[44px] rounded-lg border border-cream-paris/25 px-4 py-2 text-sm font-medium text-cream-paris hover:border-cream-paris/50"
+            className="px-gutter-md py-2 rounded bg-surface-container-high text-on-surface border border-outline-variant font-label text-label-lg hover:bg-surface-bright transition-colors duration-state-change"
           >
             Cancel
           </button>
@@ -378,11 +412,11 @@ export function ArchiveDrawer({
             type="button"
             disabled={resetting}
             onClick={handleConfirmReset}
-            className="min-h-[44px] rounded-lg bg-red-500 px-4 py-2 text-sm font-semibold text-white hover:bg-red-400 disabled:opacity-60"
+            className="px-gutter-md py-2 rounded bg-error-container text-on-error-container border border-error/40 font-label text-label-lg hover:bg-error hover:text-on-error disabled:opacity-60 transition-colors duration-state-change"
           >
             {resetting ? "Resetting…" : "Yes, reset memory"}
           </button>
-        </div>
+        </footer>
       </dialog>
     </section>
   );
