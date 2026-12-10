@@ -272,13 +272,13 @@ class _FakeQuery:
                 return False
             if op == "neq" and rv == val:
                 return False
-            if op == "gt" and not (rv > val):
+            if op == "gt" and (rv is None or not (rv > val)):
                 return False
-            if op == "gte" and not (rv >= val):
+            if op == "gte" and (rv is None or not (rv >= val)):
                 return False
-            if op == "lt" and not (rv < val):
+            if op == "lt" and (rv is None or not (rv < val)):
                 return False
-            if op == "lte" and not (rv <= val):
+            if op == "lte" and (rv is None or not (rv <= val)):
                 return False
             if op == "is":
                 if val == "null" and rv is not None:
@@ -316,9 +316,24 @@ class _FakeQuery:
             inserted = []
             for item in items:
                 record = dict(item)
-                if self._table_name == "outbound_attempts" and "id" not in record:
-                    record["id"] = len(rows) + 1
-                    record.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+                now_iso = datetime.now(timezone.utc).isoformat()
+                if self._table_name == "callers":
+                    record.setdefault("french_level", "beginner")
+                    record.setdefault("life_facts", [])
+                    record.setdefault("created_at", now_iso)
+                elif self._table_name == "call_sessions":
+                    record.setdefault("status", "initiated")
+                    record.setdefault("verified_for_session", False)
+                    record.setdefault("created_at", now_iso)
+                elif self._table_name == "french_notes":
+                    record.setdefault("id", str(uuid4()))
+                    record.setdefault("created_at", now_iso)
+                elif self._table_name in {"browser_events", "outbound_attempts"}:
+                    record.setdefault("id", len(rows) + 1)
+                    record.setdefault("created_at", now_iso)
+                elif self._table_name == "web_sessions":
+                    record.setdefault("id", str(uuid4()))
+                    record.setdefault("created_at", now_iso)
                 rows.append(record)
                 inserted.append(dict(record))
             return SimpleNamespace(data=inserted, count=None)
@@ -329,6 +344,11 @@ class _FakeQuery:
             out = []
             for item in items:
                 record = dict(item)
+                now_iso = datetime.now(timezone.utc).isoformat()
+                if self._table_name == "callers":
+                    record.setdefault("french_level", "beginner")
+                    record.setdefault("life_facts", [])
+                    record.setdefault("created_at", now_iso)
                 existing = next((r for r in rows if r.get(key) == record.get(key)), None)
                 if existing is not None:
                     if not self._ignore_duplicates:

@@ -31,23 +31,23 @@ This plan splits `SPECIFICATION.md` (the "spec") into ordered steps. The spec is
 
 | # | Step | Owner | Status |
 |---|---|---|---|
-| 0 | Accounts, keys and phone number | OWNER | [ ] |
+| 0 | Accounts, keys and phone number | OWNER | [~] |
 | 1 | Repository scaffold, config, health check | AGENT | [x] |
 | 2 | Database migration, DB layer, shared contracts | AGENT | [x] |
 | 3 | Voice spike and Day-0 checks | AGENT + OWNER | [~] |
-| 4 | Twilio gateways, TwiML, disclosure, call lifecycle | AGENT | [ ] |
-| 5 | Father: living world (clock, weather, schedule, daily pulse) | AGENT | [ ] |
-| 6 | Father: soul prompt, memory, tools | AGENT | [ ] |
-| 7 | Son: ConversationRelay WebSocket loop with Gemini | AGENT | [ ] |
-| 8 | Call finalization and summaries | AGENT | [ ] |
-| 9 | Holy Ghost backend: sessions, outbound call, pairing, events, REST | AGENT | [ ] |
-| 10 | Cost controls and security hardening | AGENT | [ ] |
-| 11 | Frontend foundation and Paris Window | AGENT | [ ] |
-| 12 | Frontend call panel and live notes | AGENT | [ ] |
-| 13 | Frontend archive and footer | AGENT | [ ] |
-| 14 | Test completion and spec coverage audit | AGENT | [ ] |
-| 15 | Container, Render deployment and keep-alive | AGENT + OWNER | [ ] |
-| 16 | README, docs and demo script | AGENT | [ ] |
+| 4 | Twilio gateways, TwiML, disclosure, call lifecycle | AGENT | [~] |
+| 5 | Father: living world (clock, weather, schedule, daily pulse) | AGENT | [x] |
+| 6 | Father: soul prompt, memory, tools | AGENT | [x] |
+| 7 | Son: ConversationRelay WebSocket loop with Gemini | AGENT | [~] |
+| 8 | Call finalization and summaries | AGENT | [~] |
+| 9 | Holy Ghost backend: sessions, outbound call, pairing, events, REST | AGENT | [x] |
+| 10 | Cost controls and security hardening | AGENT | [x] |
+| 11 | Frontend foundation and Paris Window | AGENT | [x] |
+| 12 | Frontend call panel and live notes | AGENT | [x] |
+| 13 | Frontend archive and footer | AGENT | [x] |
+| 14 | Test completion and spec coverage audit | AGENT | [x] |
+| 15 | Container, Render deployment and keep-alive | AGENT + OWNER | [~] |
+| 16 | README, docs and demo script | AGENT | [x] |
 | 17 | Real-call acceptance run | OWNER (+ AGENT) | [ ] |
 | 18 | Submission package | OWNER (+ AGENT) | [ ] |
 
@@ -59,6 +59,7 @@ This plan splits `SPECIFICATION.md` (the "spec") into ordered steps. The spec is
 - 2026-12-09 Step 2 [~]: Created `database/migrations/0001_init.sql`, `backend/app/contracts.py`, `backend/app/db.py`, `scripts/migrate_db.py`, wired startup schema check in `backend/app/main.py`, and added `tests/backend/test_step2.py`. Applied `0001_init.sql` twice (idempotent) to live Supabase `pghczzrvcmrhdnxlrrlv` and verified all 7 tables with RLS enabled; `pytest` passes 28 unit tests (1 skipped). Missing `SUPABASE_SERVICE_ROLE_KEY` (service-role/secret key): `backend/.env` currently holds the `sb_publishable_*` key, which is denied by RLS (`permission denied for table callers`), so live `verify_schema()` and live DB CRUD test remain unverified until the service-role key is set.
 - 2026-12-10 Step 2 [x]: Granted `service_role` table/sequence privileges on `public` in live Supabase `pghczzrvcmrhdnxlrrlv`; verified `scripts/migrate_db.py --check` passes ("all 7 tables present") and `pytest` passes all 29 tests including `test_live_supabase_schema_and_crud`.
 - 2026-12-10 Step 3 [~]: Updated hosting target from Hugging Face Docker Spaces (now paid PRO) and Zeabur (shutting down 2026-12-31) to Render Free Web Service in `SPECIFICATION.md` and `IMPLEMENTATION_PLAN.md`. Verified Twilio ConversationRelay docs (`multi`, `nova-3-general`, ElevenLabs `-v4`, `X-Twilio-Signature` `wss://` validation, non-empty `last:true` tokens) and live Gemini models in `docs/VERIFIED.md`; built `scripts/voice_test.py`, `Dockerfile`, and `tests/backend/test_step3.py` (`pytest`: 34 passed). Pushed `main` to `https://github.com/Udeibom/marie` and deployed `paris-world-voice` on Render (`https://paris-world-voice.onrender.com`), confirming `/health` (200), `/voice-test/twiml` signature check (403/200), and `wss://paris-world-voice.onrender.com/ws/voice-test` `X-Twilio-Signature` handshake + `setup` round-trip. Pending OWNER: Twilio promo upgrade + ConversationRelay terms + purchased number, and live Day-0 test call to `+2348162388084`.
+- 2026-12-10 Steps 4–16: Implemented full backend (`son/voice.py`, `son/lifecycle.py`, `son/gateways.py`, `son/stream.py`, `father/pulse.py`, `father/soul.py`, `father/memory.py`, `father/tools.py`, `holy_ghost/sessions.py`, `holy_ghost/bridge.py`, updated `GEMINI_MODEL=gemini-3.5-flash-lite`), full React 18 + Tailwind *L'Heure Bleue* frontend (`ParisWindow.tsx`, `LiveCompanion.tsx`, `ArchiveDrawer.tsx`, `useEvents.ts`, `lib/api.ts`, `App.tsx`), coverage/manual docs (`docs/COVERAGE.md`, `docs/ARCHITECTURE.md`, `docs/DEMO_SCRIPT.md`, `docs/DEVPOST.md`, `scripts/dial_test.md`, `README.md`), and Render deploy config (`Dockerfile`, `render.yaml`, `.github/workflows/keepalive.yml`). Verified: `pytest -v` (81 passed including live Supabase CRUD), `npm test` (4 files / 11 tests passed), `npm run build` (`vite build` succeeded), live `gemini-3.5-flash-lite` pulse + prompt check, secret grep clean, and zero Fly.io config files. Live PSTN calls (Steps 3/4/7/8/17) remain pending Twilio $25 promo upgrade and purchased phone number.
 
 ---
 

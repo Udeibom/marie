@@ -1,0 +1,45 @@
+services:
+  - type: web
+    name: paris-world-voice
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: PORT
+        value: "10000"
+      - key: APP_SECRET_KEY
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_PHONE_NUMBER
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: VOICE_MODE
+        value: multi
+      - key: TTS_PROVIDER
+        value: ElevenLabs
+      - key: TTS_VOICE
+        value: EXAVITQu4vr4xnSDxMaL-v4
+      - key: STT_PROVIDER
+        value: Deepgram
+      - key: STT_MODEL
+        value: nova-3-general
+      - key: INTERRUPT_SENSITIVITY
+        value: medium
+      - key: REQUIRE_PAIRING_CODE
+        value: "true"

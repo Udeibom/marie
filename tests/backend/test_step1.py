@@ -102,7 +102,10 @@ def test_health_endpoint_returns_status_and_db() -> None:
 
 
 def test_uniform_error_format() -> None:
-    app = create_app(Settings(APP_ENV="development"))
+    app = create_app(
+        Settings(APP_ENV="development"),
+        frontend_dist_dir=Path("/nonexistent-frontend-dist"),
+    )
 
     @app.get("/boom-app")
     async def boom_app() -> None:
@@ -118,7 +121,7 @@ def test_uniform_error_format() -> None:
 
     client = TestClient(app, raise_server_exceptions=False)
 
-    r_404 = client.get("/does-not-exist")
+    r_404 = client.get("/api/does-not-exist")
     assert r_404.status_code == 404
     assert set(r_404.json()["error"].keys()) == {"code", "message"}
 

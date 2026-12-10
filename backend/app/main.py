@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -128,8 +129,9 @@ def create_app(
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI):
         logger.info(
-            "Starting Paris-World backend (env=%s, host=%s)",
+            "Cold start: Paris-World backend initializing (env=%s, port=%s, host=%s)",
             resolved_settings.APP_ENV,
+            resolved_settings.PORT,
             resolved_settings.PUBLIC_HOST,
         )
         db_instance: Database | None = getattr(fastapi_app.state, "db", None)
@@ -142,6 +144,7 @@ def create_app(
             db_instance = await Database.connect(resolved_settings)
             owns_db = True
 
+        maintenance_task: asyncio.Task[None] | None = None
         if db_instance is not None:
             try:
                 await db_instance.verify_schema()
@@ -151,6 +154,12 @@ def create_app(
                 raise
             fastapi_app.state.db = db_instance
             fastapi_app.state.db_ready = True
+            if resolved_settings.APP_ENV != "test":
+                from app.father.pulse import maintenance_loop
+
+                maintenance_task = asyncio.create_task(
+                    maintenance_loop(db_instance, resolved_settings)
+                )
         else:
             fastapi_app.state.db = None
             fastapi_app.state.db_ready = False
@@ -158,6 +167,10 @@ def create_app(
         try:
             yield
         finally:
+            if maintenance_task is not None:
+                maintenance_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await maintenance_task
             if owns_db and fastapi_app.state.db is not None:
                 await fastapi_app.state.db.close()
             logger.info("Shutting down Paris-World backend")
@@ -181,6 +194,17 @@ def create_app(
         )
 
     _register_exception_handlers(fastapi_app)
+
+    from app.holy_ghost.bridge import router as bridge_router
+    from app.holy_ghost.sessions import router as session_router
+    from app.son.gateways import outbound_router, router as twilio_router
+    from app.son.stream import router as stream_router
+
+    fastapi_app.include_router(session_router)
+    fastapi_app.include_router(bridge_router)
+    fastapi_app.include_router(outbound_router)
+    fastapi_app.include_router(twilio_router)
+    fastapi_app.include_router(stream_router)
 
     @fastapi_app.get("/health")
     async def health(request: Request) -> dict[str, Any]:

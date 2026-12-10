@@ -49,9 +49,10 @@ Recorded and verified against current vendor documentation and live checks on **
 - **Checked:** 2026-12-10
 - **Source:** Live `google.genai.Client.models.list()` against configured `GEMINI_API_KEY`, plus https://ai.google.dev/gemini-api/docs/models.
 - **Verified Findings:**
-  - Google AI Studio docs indicate `gemini-2.5-flash` is being phased out/routed toward newer Flash models (`gemini-3.5-flash-lite` noted in docs).
+  - Live call to `models/gemini-2.5-flash` on 2026-12-10 returned `404 NOT_FOUND` (`"This model models/gemini-2.5-flash is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite"`).
+  - Live `generate_content` with `gemini-3.5-flash-lite` succeeded (`OK`); `gemini-3.5-flash` returned transient `503 UNAVAILABLE` during check.
   - Live `models.list()` on the project's API key returned: `models/gemini-2.5-flash`, `models/gemini-2.5-flash-lite`, `models/gemini-2.5-pro`, `models/gemini-3.1-flash-lite`, `models/gemini-3.5-flash`, `models/gemini-3.5-flash-lite`, `models/gemini-3.6-flash`, `models/gemini-3.7-flash`, `models/gemini-3.8-flash`.
-  - Keep `GEMINI_MODEL` configurable via `.env` (`gemini-2.5-flash` or `gemini-3.5-flash` / `gemini-3.5-flash-lite` to be verified in Step 5).
+  - Default `GEMINI_MODEL` updated to **`gemini-3.5-flash-lite`** in `config.py`, `.env.example`, and `.env`.
 
 ---
 

@@ -6,8 +6,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
+import httpx
 from postgrest.exceptions import APIError
 from supabase import AsyncClient, create_async_client
+from supabase.client import AsyncClientOptions
 
 from app.config import Settings, get_settings
 
@@ -85,8 +87,13 @@ def _is_missing_table_error(exc: Exception) -> bool:
 class Database:
     """Thin async wrapper over Supabase PostgREST for parameterised CRUD helpers."""
 
-    def __init__(self, client: AsyncClient | Any) -> None:
+    def __init__(
+        self,
+        client: AsyncClient | Any,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
         self.client = client
+        self._http_client = http_client
 
     @classmethod
     async def connect(cls, settings: Settings | None = None) -> "Database":
@@ -98,14 +105,21 @@ class Database:
             raise DatabaseError(
                 "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured"
             )
-        client = await create_async_client(url, key)
-        return cls(client)
+        http_client = httpx.AsyncClient(http2=False, timeout=15.0)
+        client = await create_async_client(
+            url,
+            key,
+            options=AsyncClientOptions(httpx_client=http_client),
+        )
+        return cls(client, http_client=http_client)
 
     async def close(self) -> None:
         """Close the underlying PostgREST HTTP session if initialized."""
         postgrest = getattr(self.client, "_postgrest", None)
         if postgrest is not None and hasattr(postgrest, "aclose"):
             await postgrest.aclose()
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
 
     async def verify_schema(
         self,
