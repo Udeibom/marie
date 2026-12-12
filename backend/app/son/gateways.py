@@ -325,7 +325,8 @@ async def twilio_outbound_connect(
         disclosure = (
             settings.DISCLOSURE_RETURNING if returning else settings.DISCLOSURE_FIRST
         )
-        resp.say(disclosure)
+        if disclosure.strip():
+            resp.say(disclosure)
         gather = Gather(
             input="dtmf",
             num_digits=4,

@@ -178,8 +178,8 @@ export function ArchiveDrawer({
             {groupedNotes.length === 0 ? (
               <div className="bg-surface-container border border-dashed border-outline-variant rounded p-gutter-xl text-center">
                 <p className="font-body text-body-lg text-on-surface-variant max-w-lg mx-auto">
-                  No French notes yet. Ask Marie to call you and verify the pairing code—any
-                  corrections she teaches during your calls will appear here.
+                  No French notes yet. Call Marie or ask her to call you—any corrections she
+                  teaches during your calls will appear here.
                 </p>
               </div>
             ) : (

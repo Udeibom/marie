@@ -42,6 +42,11 @@ def _step4_settings(**overrides: object) -> Settings:
         "VOICE_MODE": "multi",
         "MAX_CONCURRENT_CALLS": 3,
         "REQUIRE_PAIRING_CODE": True,
+        "DISCLOSURE_FIRST": (
+            "Welcome to Paris-World, an interactive fiction. "
+            "Marie is a fictional character, voiced by AI. Connecting you now."
+        ),
+        "DISCLOSURE_RETURNING": "Paris-World, an AI-voiced fiction. Connecting you to Marie.",
     }
     base.update(overrides)
     return Settings(**base)
@@ -111,6 +116,14 @@ def test_build_twiml_multi_and_dual_disclosure_and_params() -> None:
     dual_langs = dual_root.findall("./Connect/ConversationRelay/Language")
     assert [el.attrib["code"] for el in dual_langs] == ["en-US", "fr-FR"]
     assert dual_langs[0].find("./Failover") is not None
+
+    # Empty disclosure skips <Say> and connects straight to <ConversationRelay>
+    no_disc_settings = _step4_settings(DISCLOSURE_FIRST="", DISCLOSURE_RETURNING="")
+    xml_direct = build_conversation_relay_twiml("CA102", "inbound", returning=False, settings=no_disc_settings)
+    direct_root = ET.fromstring(xml_direct)
+    direct_children = list(direct_root)
+    assert len(direct_children) == 1
+    assert direct_children[0].tag == "Connect"
 
 
 def test_inbound_signature_accepted_rejected_and_first_vs_returning() -> None:

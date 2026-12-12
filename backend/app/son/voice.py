@@ -163,7 +163,8 @@ def build_conversation_relay_twiml(
         disclosure = (
             resolved.DISCLOSURE_RETURNING if returning else resolved.DISCLOSURE_FIRST
         )
-        response.say(disclosure)
+        if disclosure.strip():
+            response.say(disclosure)
 
     voice = resolved.TTS_VOICE.strip() or DEFAULT_TTS_VOICE
     speech_model = resolved.STT_MODEL.strip() or DEFAULT_STT_MODEL
