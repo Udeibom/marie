@@ -170,22 +170,38 @@ def build_conversation_relay_twiml(
     speech_model = resolved.STT_MODEL.strip() or DEFAULT_STT_MODEL
 
     connect = Connect()
-    relay = ConversationRelay(
-        url=f"wss://{host}/ws/conversation",
-        hints=VOICE_HINTS,
-        interruptible="speech",
-        interrupt_sensitivity=resolved.INTERRUPT_SENSITIVITY,
-        ignore_backchannel="true",
-        application_reconnect="true",
-    )
+    relay_kwargs: dict[str, str] = {
+        "url": f"wss://{host}/ws/conversation",
+        "tts_provider": resolved.TTS_PROVIDER,
+        "voice": voice,
+        "hints": VOICE_HINTS,
+        "interruptible": "speech",
+        "interrupt_sensitivity": resolved.INTERRUPT_SENSITIVITY,
+        "ignore_backchannel": "true",
+        "echo_prompt_filtering": "true",
+        "speech_timeout": "auto",
+        "application_reconnect": "true",
+    }
+    if resolved.VOICE_MODE == "multi":
+        relay_kwargs.update(
+            {
+                "language": "multi",
+                "tts_language": "multi",
+                "transcription_language": "multi",
+                "transcription_provider": resolved.STT_PROVIDER,
+                "speech_model": speech_model,
+            }
+        )
+
+    relay = ConversationRelay(**relay_kwargs)
 
     if resolved.VOICE_MODE == "multi":
         relay.append(
             Language(
                 code="multi",
-                tts_provider="ElevenLabs",
+                tts_provider=resolved.TTS_PROVIDER,
                 voice=voice,
-                transcription_provider="Deepgram",
+                transcription_provider=resolved.STT_PROVIDER,
                 speech_model=speech_model,
             )
         )
@@ -197,9 +213,9 @@ def build_conversation_relay_twiml(
         for lang_code, google_voice in dual_languages:
             lang_el = Language(
                 code=lang_code,
-                tts_provider="ElevenLabs",
+                tts_provider=resolved.TTS_PROVIDER,
                 voice=voice,
-                transcription_provider="Deepgram",
+                transcription_provider=resolved.STT_PROVIDER,
                 speech_model=speech_model,
             )
             lang_el.append(

@@ -446,3 +446,50 @@ async def test_gemini_failure_paths_and_silence_and_reconnect() -> None:
     ws2.disconnect()
     await t2
     await _wait_until(lambda: call_sid3 not in get_active_sessions())
+
+
+@pytest.mark.asyncio
+async def test_awaits_coroutine_send_message_stream_like_google_genai() -> None:
+    """Verify real google-genai AsyncChat coroutine-returning send_message_stream is awaited."""
+    settings = _step7_settings()
+    fake_client = _FakeSupabaseClient()
+    db = Database(fake_client)
+    call_sid = "CA_CORO_STREAM"
+
+    class _CoroChat:
+        async def send_message_stream(self, _message: Any):
+            async def _gen():
+                yield SimpleNamespace(text="Allô, c'est Marie! ", function_calls=[])
+                yield SimpleNamespace(text="Ça va?", function_calls=[])
+
+            return _gen()
+
+    token = sign_call_token(call_sid, settings)
+    ws = _FakeWebSocket(
+        [
+            {
+                "type": "setup",
+                "callSid": call_sid,
+                "from": "+2347067127487",
+                "customParameters": {"direction": "inbound", "callToken": token},
+            }
+        ],
+        _ws_headers(settings),
+    )
+    t = asyncio.create_task(
+        handle_conversation_socket(
+            ws,  # type: ignore[arg-type]
+            settings,
+            db,
+            chat_factory=lambda _s, _p: _CoroChat(),
+            rest_ender=lambda _s, _sid: None,
+            time_scale=0.01,
+        )
+    )
+    await _wait_until(lambda: any("Ça va?" in m.get("token", "") for m in ws.sent))
+    text_msgs = [m for m in ws.sent if m["type"] == "text"]
+    assert text_msgs[-1]["last"] is True
+    assert text_msgs[-1]["lang"] == "multi"
+    assert "Allô, c'est Marie!" in "".join(m["token"] for m in text_msgs)
+    ws.disconnect()
+    await t

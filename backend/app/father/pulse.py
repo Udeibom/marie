@@ -188,6 +188,7 @@ async def _fetch_open_meteo_weather() -> tuple[str | None, float | None]:
         return weather_text, temp
     except Exception as exc:
         logger.warning("Open-Meteo weather fetch failed, continuing without weather: %s", exc)
+        _weather_cache = (now_mono - WEATHER_CACHE_TTL_SECONDS + 300.0, None, None)
         return None, None
 
 

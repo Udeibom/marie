@@ -98,6 +98,10 @@ def test_build_twiml_multi_and_dual_disclosure_and_params() -> None:
     relay = children[1].find("./ConversationRelay")
     assert relay is not None
     assert relay.attrib["url"] == "wss://paris-world-voice.onrender.com/ws/conversation"
+    assert relay.attrib["ttsProvider"] == "ElevenLabs"
+    assert relay.attrib["language"] == "multi"
+    assert relay.attrib["ttsLanguage"] == "multi"
+    assert relay.attrib["echoPromptFiltering"] == "true"
     assert "+1" not in relay.attrib["url"]
     assert "step4" not in relay.attrib["url"]
 

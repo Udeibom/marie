@@ -57,7 +57,7 @@ class Settings(BaseSettings):
     TTS_VOICE: str = ""
     STT_PROVIDER: str = "Deepgram"
     STT_MODEL: str = ""
-    INTERRUPT_SENSITIVITY: Literal["high", "medium", "low"] = "medium"
+    INTERRUPT_SENSITIVITY: Literal["high", "medium", "low"] = "low"
 
     REQUIRE_PAIRING_CODE: bool = True
     OUTBOUND_CALL_LIMIT_PER_HOUR: int = Field(default=3, ge=1)

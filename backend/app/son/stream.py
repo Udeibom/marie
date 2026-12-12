@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -180,6 +181,8 @@ class _BufferedTwilioSender:
         }
         if self.voice_mode == "dual":
             payload["lang"] = detect_reply_language(token)
+        else:
+            payload["lang"] = "multi"
         return json.dumps(payload)
 
     async def send_chunk(self, raw_chunk: str) -> None:
@@ -569,7 +572,8 @@ async def _stream_gemini_message(
     pending_input: Any = message
     while True:
         function_calls: list[Any] = []
-        stream = session.gemini_chat.send_message_stream(pending_input)
+        raw_stream = session.gemini_chat.send_message_stream(pending_input)
+        stream = await raw_stream if inspect.isawaitable(raw_stream) else raw_stream
         async for chunk in stream:
             delta_text, calls = _extract_chunk_text_and_calls(chunk)
             if delta_text:
@@ -660,6 +664,12 @@ async def _run_turn_generation(
         session.turns_count += 1
         session.append_history("assistant", spoken_text)
         session.append_transcript("marie", spoken_text)
+        logger.info(
+            "Marie spoke turn (call_sid=%s, turn=%s, chars=%s)",
+            session.call_sid,
+            session.turns_count,
+            len(spoken_text),
+        )
 
         if session.hangup_after_speech:
             await _end_call_cleanly(
@@ -909,7 +919,7 @@ async def handle_conversation_socket(
                 )
 
             elif msg_type == "prompt":
-                if session is None:
+                if session is None or session.hangup_after_speech:
                     continue
                 if not msg.get("last"):
                     continue
@@ -920,6 +930,12 @@ async def handle_conversation_socket(
                 lang = str(msg.get("lang") or "").strip()
                 if lang:
                     session.last_caller_lang = lang
+                logger.info(
+                    "Caller prompt received (call_sid=%s, lang=%s, chars=%s)",
+                    session.call_sid,
+                    lang or "unknown",
+                    len(voice_prompt),
+                )
 
                 if session.silence_task is not None and not session.silence_task.done():
                     session.silence_task.cancel()
@@ -947,8 +963,9 @@ async def handle_conversation_socket(
                 )
 
             elif msg_type == "interrupt":
-                if session is None:
+                if session is None or session.hangup_after_speech:
                     continue
+                logger.info("Caller interrupted turn (call_sid=%s)", session.call_sid)
                 if session.gen_task is not None and not session.gen_task.done():
                     session.gen_task.cancel()
                     with suppress(asyncio.CancelledError):

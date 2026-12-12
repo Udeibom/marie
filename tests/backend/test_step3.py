@@ -49,7 +49,7 @@ def test_build_spike_twiml_multi_and_dual() -> None:
     assert relay is not None
     assert relay.attrib["url"] == "wss://marie-test.onrender.com/ws/voice-test"
     assert relay.attrib["interruptible"] == "speech"
-    assert relay.attrib["interruptSensitivity"] == "medium"
+    assert relay.attrib["interruptSensitivity"] == "low"
     assert relay.attrib["ignoreBackchannel"] == "true"
     assert relay.attrib["applicationReconnect"] == "true"
 
