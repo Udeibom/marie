@@ -68,13 +68,8 @@ class Settings(BaseSettings):
     OUTBOUND_ALLOWED_COUNTRY_CODES: str = ""
     KILL_SWITCH: bool = False
 
-    DISCLOSURE_FIRST: str = (
-        "Welcome to Paris-World, an interactive fiction. "
-        "Marie is a fictional character, voiced by AI. Connecting you now."
-    )
-    DISCLOSURE_RETURNING: str = (
-        "Paris-World, an AI-voiced fiction. Connecting you to Marie."
-    )
+    DISCLOSURE_FIRST: str = ""
+    DISCLOSURE_RETURNING: str = ""
 
     @model_validator(mode="after")
     def _normalize_and_validate(self) -> "Settings":
