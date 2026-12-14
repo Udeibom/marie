@@ -493,3 +493,79 @@ async def test_awaits_coroutine_send_message_stream_like_google_genai() -> None:
     assert "Allô, c'est Marie!" in "".join(m["token"] for m in text_msgs)
     ws.disconnect()
     await t
+
+
+@pytest.mark.asyncio
+async def test_end_call_finalizes_summary_without_self_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calling end_call inside gen_task must persist call summary before closing."""
+    settings = _step7_settings()
+    fake_client = _FakeSupabaseClient()
+    db = Database(fake_client)
+    call_sid = "CA_SUMMARY_END"
+    await memory.create_call_session(db, call_sid, "+2347067127487", "outbound")
+
+    async def _fake_summary(*_args: Any, **_kwargs: Any) -> Any:
+        return memory._CallSummarySchema(
+            summary="Talked about weather in Nigeria and learned s'asseoir.",
+            new_facts=["Job hunting in Nigeria"],
+            french_level="beginner",
+        )
+
+    monkeypatch.setattr(memory, "_summarize_transcript_with_gemini", _fake_summary)
+
+    class _EndChat:
+        def __init__(self) -> None:
+            self.n = 0
+
+        async def send_message_stream(self, _msg: Any):
+            self.n += 1
+
+            async def _gen():
+                if self.n == 1:
+                    yield SimpleNamespace(text="Bonjour!", function_calls=[])
+                elif self.n == 2:
+                    yield SimpleNamespace(text="Cool!", function_calls=[])
+                elif self.n == 3:
+                    fc = SimpleNamespace(name="end_call", args={"reason": "bye"}, id="fc_end")
+                    yield SimpleNamespace(text="Au revoir! ", function_calls=[fc])
+                else:
+                    yield SimpleNamespace(text="À bientôt!", function_calls=[])
+
+            return _gen()
+
+    token = sign_call_token(call_sid, settings)
+    ws = _FakeWebSocket(
+        [
+            {
+                "type": "setup",
+                "callSid": call_sid,
+                "from": "+14633301894",
+                "to": "+2347067127487",
+                "customParameters": {"direction": "outbound", "callToken": token},
+            }
+        ],
+        _ws_headers(settings),
+    )
+    t = asyncio.create_task(
+        handle_conversation_socket(
+            ws,  # type: ignore[arg-type]
+            settings,
+            db,
+            chat_factory=lambda _s, _p: _EndChat(),
+            rest_ender=lambda _s, _sid: None,
+            time_scale=0.002,
+        )
+    )
+    await _wait_until(lambda: any("Bonjour!" in m.get("token", "") for m in ws.sent))
+    ws.push({"type": "prompt", "voicePrompt": "Hello Marie", "last": True})
+    await _wait_until(lambda: any("Cool!" in m.get("token", "") for m in ws.sent))
+    ws.push({"type": "prompt", "voicePrompt": "Goodbye", "last": True})
+    await _wait_until(lambda: call_sid not in get_active_sessions())
+    ws.disconnect()
+    await t
+
+    row = fake_client.tables["call_sessions"][0]
+    assert row["summary"] == "Talked about weather in Nigeria and learned s'asseoir."
+    assert row["finalized_at"] is not None

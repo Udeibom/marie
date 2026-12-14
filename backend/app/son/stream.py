@@ -420,8 +420,9 @@ async def _finalize_session(
         return
     session.finalized = True
 
+    current_task = asyncio.current_task()
     for task in (session.gen_task, session.silence_task, session.max_duration_task, session.reconnect_task):
-        if task is not None and not task.done():
+        if task is not None and not task.done() and task is not current_task:
             task.cancel()
 
     duration_s = round(max(0.0, time.monotonic() - session.started_at), 2)
@@ -433,18 +434,28 @@ async def _finalize_session(
         session.gemini_failures,
     )
 
+    transcript_snapshot = list(session.transcript)
+    session.transcript.clear()
+
+    if session.tool_ctx is not None and session.tool_ctx.pending_tasks:
+        pending = list(session.tool_ctx.pending_tasks)
+        with suppress(Exception):
+            await asyncio.wait_for(
+                asyncio.gather(*pending, return_exceptions=True),
+                timeout=3.0,
+            )
+
+    if db is not None:
+        with suppress(Exception):
+            await memory.finalize_call(db, session.call_sid, transcript_snapshot)
+        with suppress(Exception):
+            await transition_call_status(db, session.call_sid, "completed")
+
     _CALL_SESSIONS.pop(session.call_sid, None)
     release_active_call(session.call_sid)
     if session.acquired_semaphore:
         session.acquired_semaphore = False
         semaphore.release()
-
-    if db is not None:
-        with suppress(Exception):
-            await transition_call_status(db, session.call_sid, "completed")
-        with suppress(Exception):
-            await memory.finalize_call(db, session.call_sid, session.transcript)
-    session.transcript.clear()
 
 
 def _schedule_silence_timer(
@@ -570,18 +581,31 @@ async def _stream_gemini_message(
     db: Database | None,
 ) -> None:
     pending_input: Any = message
+    retried_503 = False
     while True:
         function_calls: list[Any] = []
-        raw_stream = session.gemini_chat.send_message_stream(pending_input)
-        stream = await raw_stream if inspect.isawaitable(raw_stream) else raw_stream
-        async for chunk in stream:
-            delta_text, calls = _extract_chunk_text_and_calls(chunk)
-            if delta_text:
-                for ready in chunker.feed(delta_text):
-                    await sender.send_chunk(ready)
-                    session.spoken_so_far = "".join(sender.spoken_parts)
-            if calls:
-                function_calls.extend(calls)
+        try:
+            raw_stream = session.gemini_chat.send_message_stream(pending_input)
+            stream = await raw_stream if inspect.isawaitable(raw_stream) else raw_stream
+            async for chunk in stream:
+                delta_text, calls = _extract_chunk_text_and_calls(chunk)
+                if delta_text:
+                    for ready in chunker.feed(delta_text):
+                        await sender.send_chunk(ready)
+                        session.spoken_so_far = "".join(sender.spoken_parts)
+                if calls:
+                    function_calls.extend(calls)
+        except Exception as exc:
+            if (
+                not retried_503
+                and not sender.spoken_parts
+                and sender._pending is None
+                and ("503" in str(exc) or "UNAVAILABLE" in str(exc).upper())
+            ):
+                retried_503 = True
+                await asyncio.sleep(0.25)
+                continue
+            raise
 
         if not function_calls:
             break
@@ -599,7 +623,13 @@ async def _stream_gemini_message(
                         session.browser_session_id if session.verified_for_session else None
                     ),
                 )
-            tool_result = await execute_tool_call(fc_name, fc_args, session.tool_ctx, db)
+            tool_result = await execute_tool_call(
+                fc_name,
+                fc_args,
+                session.tool_ctx,
+                db,
+                defer_persistence=True,
+            )
             if session.tool_ctx.hangup_after_speech:
                 session.hangup_after_speech = True
             response_parts.append(

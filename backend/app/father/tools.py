@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from dataclasses import dataclass, field
@@ -175,6 +176,64 @@ class ToolExecutionContext:
     notes_saved_count: int = 0
     hangup_after_speech: bool = False
     end_reason: str | None = None
+    pending_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+
+
+async def _persist_note_bg(
+    parsed: SaveFrenchNoteArgs,
+    ctx: ToolExecutionContext,
+    db: Database,
+) -> None:
+    try:
+        note_row = await memory.save_french_note(
+            db,
+            ctx.call_sid,
+            parsed.mistake,
+            parsed.correction,
+            parsed.explanation,
+        )
+        if ctx.browser_session_id:
+            event_payload = FrenchNotePayload(
+                id=str(note_row["id"]),
+                mistake=str(note_row["mistake"]),
+                correction=str(note_row["correction"]),
+                explanation=str(note_row["explanation"]),
+                created_at=note_row["created_at"],
+            )
+            await db.insert_one(
+                "browser_events",
+                {
+                    "session_id": ctx.browser_session_id,
+                    "type": "french_note",
+                    "payload": event_payload.model_dump(mode="json"),
+                },
+            )
+    except Exception as exc:
+        logger.warning("Background save_french_note persistence failed: %s", exc)
+
+
+async def _persist_fact_bg(
+    parsed: UpdateCallerFactArgs,
+    phone_number: str,
+    db: Database,
+) -> None:
+    try:
+        await memory.update_caller_fact(
+            db,
+            phone_number,
+            name=parsed.name,
+            city=parsed.city,
+            new_fact=parsed.new_fact,
+            french_level=parsed.french_level,
+        )
+    except Exception as exc:
+        logger.warning("Background update_caller_fact persistence failed: %s", exc)
+
+
+def _track_bg_task(ctx: ToolExecutionContext, coro: Any) -> None:
+    task = asyncio.create_task(coro)
+    ctx.pending_tasks.add(task)
+    task.add_done_callback(ctx.pending_tasks.discard)
 
 
 async def execute_tool_call(
@@ -182,6 +241,8 @@ async def execute_tool_call(
     raw_args: dict[str, Any] | None,
     ctx: ToolExecutionContext,
     db: Database | None,
+    *,
+    defer_persistence: bool = False,
 ) -> ToolResult:
     """Validate and execute one of Marie's three tools; never raises to callers."""
     args_dict = raw_args if isinstance(raw_args, dict) else {}
@@ -199,29 +260,32 @@ async def execute_tool_call(
                 )
 
             if db is not None and ctx.phone_number is not None:
-                note_row = await memory.save_french_note(
-                    db,
-                    ctx.call_sid,
-                    parsed.mistake,
-                    parsed.correction,
-                    parsed.explanation,
-                )
-                if ctx.browser_session_id:
-                    event_payload = FrenchNotePayload(
-                        id=str(note_row["id"]),
-                        mistake=str(note_row["mistake"]),
-                        correction=str(note_row["correction"]),
-                        explanation=str(note_row["explanation"]),
-                        created_at=note_row["created_at"],
+                if defer_persistence:
+                    _track_bg_task(ctx, _persist_note_bg(parsed, ctx, db))
+                else:
+                    note_row = await memory.save_french_note(
+                        db,
+                        ctx.call_sid,
+                        parsed.mistake,
+                        parsed.correction,
+                        parsed.explanation,
                     )
-                    await db.insert_one(
-                        "browser_events",
-                        {
-                            "session_id": ctx.browser_session_id,
-                            "type": "french_note",
-                            "payload": event_payload.model_dump(mode="json"),
-                        },
-                    )
+                    if ctx.browser_session_id:
+                        event_payload = FrenchNotePayload(
+                            id=str(note_row["id"]),
+                            mistake=str(note_row["mistake"]),
+                            correction=str(note_row["correction"]),
+                            explanation=str(note_row["explanation"]),
+                            created_at=note_row["created_at"],
+                        )
+                        await db.insert_one(
+                            "browser_events",
+                            {
+                                "session_id": ctx.browser_session_id,
+                                "type": "french_note",
+                                "payload": event_payload.model_dump(mode="json"),
+                            },
+                        )
 
             ctx.saved_note_keys.add(dedupe_key)
             ctx.notes_saved_count += 1
@@ -238,14 +302,17 @@ async def execute_tool_call(
                 return ToolResult(ok=False, error="No non-empty caller fields provided")
 
             if db is not None and ctx.phone_number is not None:
-                await memory.update_caller_fact(
-                    db,
-                    ctx.phone_number,
-                    name=parsed.name,
-                    city=parsed.city,
-                    new_fact=parsed.new_fact,
-                    french_level=parsed.french_level,
-                )
+                if defer_persistence:
+                    _track_bg_task(ctx, _persist_fact_bg(parsed, ctx.phone_number, db))
+                else:
+                    await memory.update_caller_fact(
+                        db,
+                        ctx.phone_number,
+                        name=parsed.name,
+                        city=parsed.city,
+                        new_fact=parsed.new_fact,
+                        french_level=parsed.french_level,
+                    )
             return ToolResult(ok=True)
 
         if tool_name == "end_call":

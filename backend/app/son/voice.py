@@ -21,7 +21,7 @@ from twilio.twiml.voice_response import (
 from app.config import Settings, get_settings
 from app.contracts import CallDirection
 
-DEFAULT_TTS_VOICE = "EXAVITQu4vr4xnSDxMaL-v4"
+DEFAULT_TTS_VOICE = "EXAVITQu4vr4xnSDxMaL-flash_v2_5-1.0_0.65_0.8"
 DEFAULT_STT_MODEL = "nova-3-general"
 
 VOICE_HINTS = (
@@ -179,7 +179,6 @@ def build_conversation_relay_twiml(
         "interrupt_sensitivity": resolved.INTERRUPT_SENSITIVITY,
         "ignore_backchannel": "true",
         "echo_prompt_filtering": "true",
-        "speech_timeout": "auto",
         "application_reconnect": "true",
     }
     if resolved.VOICE_MODE == "multi":
