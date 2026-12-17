@@ -18,6 +18,7 @@ from app.contracts import (
     CurrentCallResponse,
     DailyPulse,
     FrenchNote,
+    ParisHeadlineEvent,
     ParisJournalResponse,
     ParisStatusResponse,
     PublicConfigResponse,
@@ -34,6 +35,7 @@ from app.father.pulse import (
     get_paris_environment,
     resolve_schedule_state,
 )
+from app.father.world import presence_override
 from app.holy_ghost.sessions import require_session
 from app.main import AppError
 from app.son.gateways import hash_secret_value
@@ -115,8 +117,17 @@ async def get_paris_status(request: Request) -> ParisStatusResponse:
 
     now = datetime.now(PARIS_TZ)
     env = await get_paris_environment(now)
-    schedule = resolve_schedule_state(now)
     pulse = await get_or_create_daily_pulse(env.paris_date, db, settings)
+    schedule = resolve_schedule_state(now, override=presence_override(pulse.events))
+
+    headline_events = [
+        ParisHeadlineEvent(
+            thread=str(ev.get("thread") or "paris"),
+            headline=str(ev.get("headline") or ""),
+        )
+        for ev in (pulse.events or [])
+        if str(ev.get("headline") or "").strip() and ev.get("thread") != "reading"
+    ]
 
     return ParisStatusResponse(
         date=env.paris_date,
@@ -129,6 +140,7 @@ async def get_paris_status(request: Request) -> ParisStatusResponse:
         presence_emoji=schedule.presence_emoji,
         micro_event=pulse.micro_event,
         book_progress=pulse.book_progress,
+        headline_events=headline_events,
     )
 
 

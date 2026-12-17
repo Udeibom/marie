@@ -162,7 +162,7 @@ async def test_daily_pulse_reuse_parallel_dedupe_and_fallback() -> None:
                     {
                         "micro_event": "Benoît finally sent the frame measurements without changing them.",
                         "journal_post": "Benoît actually stuck to one set of measurements today. Celebrating quietly with tea near the window.",
-                        "book_progress": "page 118 of La Vie devant soi",
+                        "book_progress": "page 76 of La Vie devant soi",
                     }
                 )
             )

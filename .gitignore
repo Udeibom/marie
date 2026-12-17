@@ -29,3 +29,6 @@ Thumbs.db
 *.swo
 .vscode/
 .idea/
+
+# Live persona transcripts
+tests/backend/persona/out/

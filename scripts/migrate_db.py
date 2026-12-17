@@ -5,8 +5,11 @@ Usage:
      Paste the contents of `database/migrations/0001_init.sql` into the
      Supabase Dashboard SQL Editor and execute it.
 
-  2. Supabase Management API (requires a temporary Personal Access Token):
+  2. Supabase Management API (requires a temporary Personal Access Token).
+     Applies every numbered migration in database/migrations/ in order:
      SUPABASE_ACCESS_TOKEN=... python scripts/migrate_db.py --apply
+     Apply a single file only:
+     SUPABASE_ACCESS_TOKEN=... python scripts/migrate_db.py --apply --sql-file database/migrations/0002_kill_switch.sql
 
   3. Schema verification check (uses SUPABASE_URL & SUPABASE_SERVICE_ROLE_KEY):
      python scripts/migrate_db.py --check
@@ -28,7 +31,8 @@ import httpx
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BACKEND_DIR = REPO_ROOT / "backend"
-MIGRATION_PATH = REPO_ROOT / "database" / "migrations" / "0001_init.sql"
+MIGRATIONS_DIR = REPO_ROOT / "database" / "migrations"
+MIGRATION_PATH = MIGRATIONS_DIR / "0001_init.sql"
 
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
@@ -72,6 +76,38 @@ def apply_migration_via_management_api(
         )
 
 
+def migration_files(directory: Path = MIGRATIONS_DIR) -> list[Path]:
+    """Return numbered `NNNN_name.sql` migrations in ascending numeric order."""
+    candidates = [
+        path
+        for path in directory.glob("*.sql")
+        if path.stem.split("_", 1)[0].isdigit()
+    ]
+    return sorted(candidates, key=lambda p: (int(p.stem.split("_", 1)[0]), p.name))
+
+
+def apply_all_migrations(
+    *,
+    supabase_url: str,
+    access_token: str,
+    directory: Path = MIGRATIONS_DIR,
+) -> list[str]:
+    """Apply every migration in order and return the applied file names.
+
+    Every migration must be idempotent (`IF NOT EXISTS`, `ON CONFLICT DO NOTHING`), so
+    re-running the whole set against an already-migrated database is safe.
+    """
+    applied: list[str] = []
+    for sql_path in migration_files(directory):
+        apply_migration_via_management_api(
+            supabase_url=supabase_url,
+            access_token=access_token,
+            sql_path=sql_path,
+        )
+        applied.append(sql_path.name)
+    return applied
+
+
 async def check_schema() -> None:
     """Verify all required tables exist using configured Supabase credentials."""
     settings = get_settings()
@@ -90,7 +126,10 @@ def main() -> int:
     parser.add_argument(
         "--apply",
         action="store_true",
-        help="Apply database/migrations/0001_init.sql via Supabase Management API (uses SUPABASE_ACCESS_TOKEN env).",
+        help=(
+            "Apply every database/migrations/NNNN_*.sql in order via the Supabase Management API "
+            "(uses SUPABASE_ACCESS_TOKEN env). Use --sql-file to apply a single file instead."
+        ),
     )
     parser.add_argument(
         "--check",
@@ -100,8 +139,8 @@ def main() -> int:
     parser.add_argument(
         "--sql-file",
         type=Path,
-        default=MIGRATION_PATH,
-        help="Path to SQL migration file (defaults to database/migrations/0001_init.sql).",
+        default=None,
+        help="Apply only this SQL file instead of every numbered migration.",
     )
     args = parser.parse_args()
 
@@ -121,12 +160,19 @@ def main() -> int:
         if not settings.SUPABASE_URL.strip():
             print("Error: SUPABASE_URL must be configured.", file=sys.stderr)
             return 2
-        apply_migration_via_management_api(
-            supabase_url=settings.SUPABASE_URL,
-            access_token=token,
-            sql_path=args.sql_file,
-        )
-        print(f"Applied migration: {args.sql_file.name}")
+        if args.sql_file is not None:
+            apply_migration_via_management_api(
+                supabase_url=settings.SUPABASE_URL,
+                access_token=token,
+                sql_path=args.sql_file,
+            )
+            print(f"Applied migration: {args.sql_file.name}")
+        else:
+            for name in apply_all_migrations(
+                supabase_url=settings.SUPABASE_URL,
+                access_token=token,
+            ):
+                print(f"Applied migration: {name}")
 
     if args.check:
         try:

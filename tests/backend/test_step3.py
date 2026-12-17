@@ -36,6 +36,10 @@ def _spike_settings(**overrides: object) -> Settings:
         "TWILIO_PHONE_NUMBER": "+15551234567",
         "SKIP_TWILIO_SIGNATURE": False,
         "VOICE_MODE": "multi",
+        # Keep the test hermetic: do not inherit voice/STT overrides from backend/.env.
+        "TTS_VOICE": "",
+        "STT_MODEL": "",
+        "INTERRUPT_SENSITIVITY": "low",
     }
     base.update(overrides)
     return Settings(**base)

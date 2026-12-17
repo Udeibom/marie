@@ -21,7 +21,8 @@ from app.contracts import (
     FrenchNote,
     validate_e164,
 )
-from app.db import Database
+from app.db import Database, DatabaseError, _is_missing_table_error
+from app.father import relationship as relationship_mod
 
 logger = logging.getLogger("app.father.memory")
 
@@ -119,11 +120,14 @@ async def get_caller_profile(
     summaries = await get_recent_summaries(db, normalized, limit=summary_limit)
     raw_facts = row.get("life_facts") or []
     facts = [str(item) for item in raw_facts if str(item).strip()]
+    rel = await relationship_mod.get_relationship(db, normalized)
+    open_loops = relationship_mod.visible_open_loops(rel)
     return CallerProfile(
         name=row.get("name"),
         city=row.get("city"),
         french_level=row.get("french_level") or "beginner",
         life_facts=facts,
+        open_loops=open_loops,
         calls=summaries,
         last_called_at=row.get("last_called_at"),
     )
@@ -227,10 +231,23 @@ async def update_caller_fact(
     return updated[0] if updated else caller
 
 
+async def _delete_optional_table(db: Database, table: str, phone_number: str) -> None:
+    try:
+        await db.delete(table, filters={"phone_number": phone_number})
+    except DatabaseError as exc:
+        if _is_missing_table_error(exc) or (
+            exc.__cause__ is not None and _is_missing_table_error(exc.__cause__)
+        ):
+            return
+        raise
+
+
 async def reset_caller_memory(db: Database, phone_number: str) -> None:
-    """Erase notes, summaries, and personal memory for `phone_number` while keeping rate-limit rows."""
+    """Erase notes, summaries, relationship memory, caller threads, and personal memory."""
     normalized = validate_e164(phone_number)
     await db.delete("french_notes", filters={"phone_number": normalized})
+    await _delete_optional_table(db, "relationships", normalized)
+    await _delete_optional_table(db, "caller_threads", normalized)
     await db.update(
         "call_sessions",
         {"summary": None},
@@ -264,6 +281,13 @@ class _CallSummarySchema(BaseModel):
     summary: str = Field(min_length=5, max_length=700)
     new_facts: list[str] = Field(default_factory=list, max_length=3)
     french_level: FrenchLevel | None = None
+    loops_opened: list[str] = Field(default_factory=list, max_length=3)
+    loops_resolved: list[str] = Field(default_factory=list, max_length=3)
+    promises_marie: list[str] = Field(default_factory=list, max_length=2)
+    promises_caller: list[str] = Field(default_factory=list, max_length=2)
+    moments: list[str] = Field(default_factory=list, max_length=2)
+    rapport_delta: int = Field(default=0, ge=-2, le=2)
+    mood: str | None = Field(default=None, max_length=80)
 
 
 async def _summarize_transcript_with_gemini(
@@ -286,7 +310,14 @@ async def _summarize_transcript_with_gemini(
         "Output JSON:\n"
         "- summary: 2-4 concise sentences on what they discussed and any follow-ups Marie promised.\n"
         "- new_facts: 0-3 stable non-sensitive facts clearly stated by the caller (omit health, finances, passwords, card numbers, emails, phone numbers, exact addresses, or third-party private info).\n"
-        "- french_level: optional update ('beginner', 'intermediate', or 'advanced').\n\n"
+        "- french_level: optional update ('beginner', 'intermediate', or 'advanced').\n"
+        "- loops_opened: 0-3 ongoing conversational threads or plans to follow up on later (non-sensitive).\n"
+        "- loops_resolved: 0-3 earlier threads that wrapped up during this call.\n"
+        "- promises_marie: 0-2 concrete things Marie promised to do or check.\n"
+        "- promises_caller: 0-2 concrete things the caller promised to try or share.\n"
+        "- moments: 0-2 memorable shared laughs or warm moments from the call.\n"
+        "- rapport_delta: integer from -2 (hostile/rude) to +2 (warm connection).\n"
+        "- mood: short 1-3 word description of how the call felt.\n\n"
         "Transcript:\n" + "\n".join(convo_lines)
     )
     client = gemini_client or genai.Client(api_key=api_key)
@@ -297,7 +328,7 @@ async def _summarize_transcript_with_gemini(
             response_mime_type="application/json",
             response_schema=_CallSummarySchema,
             temperature=0.3,
-            max_output_tokens=300,
+            max_output_tokens=600,
         ),
     )
     raw = (getattr(response, "text", None) or "").strip()
@@ -311,12 +342,15 @@ async def finalize_call(
     *,
     settings: Settings | None = None,
     gemini_client: Any = None,
+    callbacks_offered: bool = False,
+    delivered_outcome_ids: Sequence[str] | None = None,
 ) -> bool:
     """Idempotently finalize a call once, summarize if >=2 caller turns, and emit `call_ended`."""
     claimed = await claim_call_finalization(db, call_sid)
     if claimed is None:
         return False
 
+    from app.father import consequences
     from app.father.tools import contains_sensitive_content
 
     resolved_settings = settings or get_settings()
@@ -328,6 +362,7 @@ async def finalize_call(
         summary_text: str
         filtered_facts: list[str] = []
         updated_level: FrenchLevel | None = None
+        outcome: relationship_mod.CallOutcome | None = None
         try:
             parsed = await _summarize_transcript_with_gemini(
                 turns,
@@ -340,6 +375,15 @@ async def finalize_call(
                 cleaned = fact.strip()
                 if cleaned and not contains_sensitive_content(cleaned):
                     filtered_facts.append(cleaned)
+            outcome = relationship_mod.CallOutcome(
+                loops_opened=list(parsed.loops_opened),
+                loops_resolved=list(parsed.loops_resolved),
+                promises_marie=list(parsed.promises_marie),
+                promises_caller=list(parsed.promises_caller),
+                moments=list(parsed.moments),
+                rapport_delta=max(-2, min(2, int(parsed.rapport_delta))),
+                mood=parsed.mood,
+            )
         except Exception as exc:
             logger.warning("Gemini summary failed for call_sid=%s, storing fallback: %s", call_sid, exc)
             summary_text = "Spoke briefly with Marie on Paris-World."
@@ -359,6 +403,19 @@ async def finalize_call(
                     new_fact=fact,
                     french_level=updated_level if idx == 0 else None,
                 )
+            if outcome is not None:
+                await relationship_mod.apply_call_outcome(
+                    db,
+                    str(phone_number),
+                    outcome,
+                    callbacks_offered=callbacks_offered,
+                )
+        if delivered_outcome_ids:
+            await consequences.mark_outcomes_delivered(
+                db,
+                delivered_outcome_ids,
+                current_call_sid=call_sid,
+            )
 
     browser_session_id = claimed.get("browser_session_id")
     verified = bool(claimed.get("verified_for_session"))

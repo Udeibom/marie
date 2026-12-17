@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
+from collections import deque
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -125,15 +128,40 @@ def create_app(
     resolved_settings = settings or get_settings()
     configure_logging()
     logger = logging.getLogger("app.main")
+    boot_id = uuid4().hex[:12]
+    started_at = datetime.now(timezone.utc)
+    started_mono = time.monotonic()
+    health_hits_mono: deque[float] = deque(maxlen=256)
+    health_gaps_s: deque[float] = deque(maxlen=64)
+    boot_state: dict[str, Any] = {
+        "boot_id": boot_id,
+        "started_at": started_at,
+        "started_mono": started_mono,
+        "last_health_at": None,
+        "last_health_mono": None,
+        "hits_mono": health_hits_mono,
+        "gaps_s": health_gaps_s,
+    }
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI):
         logger.info(
-            "Cold start: Paris-World backend initializing (env=%s, port=%s, host=%s)",
+            "COLD_START: Paris-World backend initializing (boot_id=%s, started_at=%s, env=%s, port=%s, host=%s)",
+            boot_id,
+            started_at.isoformat(),
             resolved_settings.APP_ENV,
             resolved_settings.PORT,
             resolved_settings.PUBLIC_HOST,
         )
+        if (
+            resolved_settings.APP_ENV != "test"
+            and resolved_settings.GEMINI_API_KEY.strip()
+        ):
+            from app.son.chat import warm_gemini_client
+
+            with suppress(Exception):
+                warm_gemini_client(resolved_settings.GEMINI_API_KEY)
+
         db_instance: Database | None = getattr(fastapi_app.state, "db", None)
         owns_db = False
         if (
@@ -183,6 +211,7 @@ def create_app(
     fastapi_app.state.settings = resolved_settings
     fastapi_app.state.db = None
     fastapi_app.state.db_ready = False
+    fastapi_app.state.boot_state = boot_state
 
     if resolved_settings.is_development:
         fastapi_app.add_middleware(
@@ -209,7 +238,46 @@ def create_app(
     @fastapi_app.get("/health")
     async def health(request: Request) -> dict[str, Any]:
         db_ok = bool(getattr(request.app.state, "db_ready", False))
-        return {"status": "ok", "db": db_ok}
+        state = request.app.state.boot_state
+        now_dt = datetime.now(timezone.utc)
+        now_mono = time.monotonic()
+
+        prev_mono = state["last_health_mono"]
+        ref_mono = prev_mono if prev_mono is not None else state["started_mono"]
+        gap_s = round(max(0.0, now_mono - ref_mono), 3)
+        state["gaps_s"].append(gap_s)
+        state["hits_mono"].append(now_mono)
+        state["last_health_mono"] = now_mono
+        state["last_health_at"] = now_dt
+
+        return {
+            "status": "ok",
+            "db": db_ok,
+            "boot_id": state["boot_id"],
+            "started_at": state["started_at"].isoformat(),
+            "last_health_at": now_dt.isoformat(),
+            "recent_gaps_seconds": list(state["gaps_s"]),
+        }
+
+    @fastapi_app.get("/health/keepalive")
+    async def health_keepalive(request: Request) -> dict[str, Any]:
+        """Read-only keep-alive telemetry: last-hour pings, longest gap, and uptime."""
+        state = request.app.state.boot_state
+        now_mono = time.monotonic()
+        cutoff = now_mono - 3600.0
+        pings_last_hour = sum(1 for ts in state["hits_mono"] if ts >= cutoff)
+        gaps = list(state["gaps_s"])
+        longest_gap = max(gaps) if gaps else round(max(0.0, now_mono - state["started_mono"]), 3)
+        last_at = state["last_health_at"]
+        return {
+            "status": "ok",
+            "boot_id": state["boot_id"],
+            "started_at": state["started_at"].isoformat(),
+            "last_health_at": last_at.isoformat() if last_at is not None else None,
+            "uptime_seconds": round(max(0.0, now_mono - state["started_mono"]), 3),
+            "pings_last_hour": pings_last_hour,
+            "longest_gap_seconds": longest_gap,
+        }
 
     dist_dir = frontend_dist_dir if frontend_dist_dir is not None else FRONTEND_DIST_DIR
     if dist_dir.is_dir():

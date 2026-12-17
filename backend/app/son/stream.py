@@ -14,7 +14,6 @@ from datetime import datetime
 from typing import Any, Callable
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from google import genai
 from google.genai import types
 from twilio.request_validator import RequestValidator
 from twilio.rest import Client as TwilioRestClient
@@ -24,24 +23,33 @@ from app.contracts import (
     CallStartedPayload,
     DailyPulse,
     ParisEnvironment,
+    WorldEventPayload,
 )
 from app.db import Database
 from app.father import memory
+from app.father.agenda import choose_agenda
+from app.father.consequences import get_due_caller_outcomes
+from app.father.events import ScheduledCallEvent, can_deliver_call_event, pick_call_event
+from app.father.opening import build_opening_hook
+from app.father.relationship import RelationshipState, get_relationship, pick_callbacks
 from app.father.pulse import (
     PARIS_TZ,
     _select_fallback_pulse,
     classify_time_of_day,
     get_or_create_daily_pulse,
     get_paris_environment,
+    get_recent_daily_pulses,
     resolve_schedule_state,
 )
 from app.father.soul import build_system_prompt
+from app.father.world import paris_date_for, presence_override
 from app.father.tools import (
     ToolExecutionContext,
     build_gemini_tools,
     execute_tool_call,
 )
 from app.main import mask_phone
+from app.son.chat import build_managed_chat
 from app.son.gateways import normalize_e164
 from app.son.lifecycle import (
     release_active_call,
@@ -66,6 +74,11 @@ RECONNECT_GRACE_SECONDS = 5.0
 SPEECH_CHARS_PER_SECOND = 14.0
 END_SPEECH_BUFFER_SECONDS = 1.0
 WRAP_UP_LEAD_SECONDS = 90.0
+
+WRAP_UP_NOTE = (
+    "The call is close to its 15-minute limit. Wrap up warmly over your next replies "
+    "and say goodbye naturally."
+)
 
 FILLER_LINE = "Attends, une seconde..."
 FALLBACK_LINES: tuple[str, ...] = (
@@ -172,6 +185,8 @@ class _BufferedTwilioSender:
         self.voice_mode = voice_mode
         self._pending: str | None = None
         self.spoken_parts: list[str] = []
+        # Called once, right after the first real (non-filler) text frame reaches Twilio.
+        self.on_first_send: Callable[[], None] | None = None
 
     def _build_msg(self, token: str, *, is_last: bool) -> str:
         payload: dict[str, Any] = {
@@ -185,25 +200,40 @@ class _BufferedTwilioSender:
             payload["lang"] = "multi"
         return json.dumps(payload)
 
+    async def _send(self, message: str, *, counts_for_latency: bool = True) -> None:
+        await self.websocket.send_text(message)
+        if counts_for_latency and self.on_first_send is not None:
+            callback, self.on_first_send = self.on_first_send, None
+            callback()
+
     async def send_chunk(self, raw_chunk: str) -> None:
         cleaned = clean_for_tts(raw_chunk, preserve_edges=True)
         if not cleaned or not cleaned.strip():
             return
         if self._pending is not None:
-            await self.websocket.send_text(self._build_msg(self._pending, is_last=False))
+            await self._send(self._build_msg(self._pending, is_last=False))
             self.spoken_parts.append(self._pending)
         self._pending = cleaned
 
-    async def send_immediate_standalone(self, raw_text: str, *, is_last: bool = True) -> None:
+    async def send_immediate_standalone(
+        self,
+        raw_text: str,
+        *,
+        is_last: bool = True,
+        counts_for_latency: bool = True,
+    ) -> None:
         cleaned = clean_for_tts(raw_text, preserve_edges=False)
         if not cleaned:
             return
-        await self.websocket.send_text(self._build_msg(cleaned, is_last=is_last))
+        await self._send(
+            self._build_msg(cleaned, is_last=is_last),
+            counts_for_latency=counts_for_latency,
+        )
         self.spoken_parts.append(cleaned)
 
     async def finish(self) -> str:
         if self._pending is not None:
-            await self.websocket.send_text(self._build_msg(self._pending, is_last=True))
+            await self._send(self._build_msg(self._pending, is_last=True))
             self.spoken_parts.append(self._pending)
             self._pending = None
         return "".join(self.spoken_parts).strip()
@@ -227,12 +257,14 @@ class CallSession:
     silence_task: asyncio.Task[None] | None = None
     max_duration_task: asyncio.Task[None] | None = None
     reconnect_task: asyncio.Task[None] | None = None
+    event_task: asyncio.Task[None] | None = None
     started_at: float = field(default_factory=time.monotonic)
     spoken_so_far: str = ""
     ws_closed: bool = False
     consecutive_failures: int = 0
     gemini_failures: int = 0
     turns_count: int = 0
+    caller_turns_count: int = 0
     last_caller_lang: str = "en"
     voice_mode: str = "multi"
     websocket: WebSocket | None = None
@@ -240,6 +272,38 @@ class CallSession:
     acquired_semaphore: bool = False
     finalized: bool = False
     wrap_up_sent: bool = False
+    # True when the chat rebuilds its system instruction per request (ManagedGeminiChat).
+    notes_via_instruction: bool = False
+    # Monotonic timestamps for the first turn: setup, context_ready, first_token, first_audio.
+    timings: dict[str, float] = field(default_factory=dict)
+    callbacks_offered: bool = False
+    due_outcome_ids: list[str] = field(default_factory=list)
+    scheduled_event: ScheduledCallEvent | None = None
+    pending_event_note: str | None = None
+    pending_world_event_emit: tuple[str, str] | None = None
+    event_delivered: bool = False
+
+    def mark(self, name: str) -> None:
+        """Record the first time a latency milestone is reached."""
+        self.timings.setdefault(name, time.monotonic())
+
+    def latency_report(self) -> dict[str, int]:
+        """Milliseconds between consecutive milestones, plus the total from setup."""
+        order = ("setup", "context_ready", "first_token", "first_audio")
+        report: dict[str, int] = {}
+        previous: float | None = None
+        for name in order:
+            at = self.timings.get(name)
+            if at is None:
+                continue
+            if previous is not None:
+                report[f"{name}_ms"] = round((at - previous) * 1000)
+            previous = at
+        if "setup" in self.timings and "first_audio" in self.timings:
+            report["first_audio_latency_ms"] = round(
+                (self.timings["first_audio"] - self.timings["setup"]) * 1000
+            )
+        return report
 
     def append_history(self, role: str, text: str) -> None:
         self.history.append({"role": role, "text": text})
@@ -274,17 +338,15 @@ def _default_gemini_chat_factory(
     settings: Settings,
     system_prompt: str,
 ) -> Any:
-    api_key = settings.GEMINI_API_KEY.strip()
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not configured")
-    client = genai.Client(api_key=api_key)
-    config = types.GenerateContentConfig(
-        system_instruction=system_prompt,
+    # The application owns the history (see son/chat.py), so interrupted turns are not lost.
+    return build_managed_chat(
+        api_key=settings.GEMINI_API_KEY,
+        model=settings.GEMINI_MODEL,
+        system_prompt=system_prompt,
         tools=build_gemini_tools(),
         max_output_tokens=MAX_OUTPUT_TOKENS_TURN,
         temperature=0.85,
     )
-    return client.aio.chats.create(model=settings.GEMINI_MODEL, config=config)
 
 
 def _default_twilio_rest_ender(settings: Settings, call_sid: str) -> None:
@@ -320,11 +382,23 @@ async def _load_setup_context(
     db: Database | None,
     phone: str | None,
     settings: Settings,
-) -> tuple[ParisEnvironment, Any, DailyPulse, Any, list[Any], list[Any]]:
+    *,
+    call_sid: str = "",
+) -> tuple[
+    ParisEnvironment,
+    Any,
+    DailyPulse,
+    Any,
+    list[Any],
+    list[Any],
+    list[DailyPulse],
+    RelationshipState | None,
+    list[dict[str, Any]],
+]:
     now = datetime.now(PARIS_TZ)
+    today_paris = paris_date_for(now)
     fallback_env = _fallback_paris_env()
-    schedule = resolve_schedule_state(now)
-    fallback_pulse = _select_fallback_pulse(now.date())
+    fallback_pulse = _select_fallback_pulse(today_paris)
 
     async def _none() -> None:
         return None
@@ -334,43 +408,79 @@ async def _load_setup_context(
 
     env_task = _run_with_timeout_fallback(
         get_paris_environment(now),
-        3.5,
+        1.5,
         fallback_env,
         "environment",
     )
     pulse_task = _run_with_timeout_fallback(
-        get_or_create_daily_pulse(now.date(), db, settings),
-        4.0,
+        get_or_create_daily_pulse(today_paris, db, settings),
+        2.5,
         fallback_pulse,
         "daily_pulse",
     )
+    recent_pulses_task = _run_with_timeout_fallback(
+        get_recent_daily_pulses(today_paris, db, limit=3) if db is not None else _empty(),
+        2.0,
+        [],
+        "recent_pulses",
+    )
     caller_task = _run_with_timeout_fallback(
         memory.get_caller_profile(db, phone) if (db is not None and phone) else _none(),
-        3.0,
+        2.0,
         None,
         "caller_profile",
     )
+    relationship_task = _run_with_timeout_fallback(
+        get_relationship(db, phone) if (db is not None and phone) else _none(),
+        2.0,
+        None,
+        "relationship",
+    )
+    due_outcomes_task = _run_with_timeout_fallback(
+        get_due_caller_outcomes(db, phone, current_call_sid=call_sid)
+        if (db is not None and phone)
+        else _empty(),
+        2.0,
+        [],
+        "due_outcomes",
+    )
     summaries_task = _run_with_timeout_fallback(
         memory.get_recent_summaries(db, phone, limit=3) if (db is not None and phone) else _empty(),
-        3.0,
+        2.0,
         [],
         "summaries",
     )
     notes_task = _run_with_timeout_fallback(
         memory.get_recent_notes(db, phone, limit=5) if (db is not None and phone) else _empty(),
-        3.0,
+        2.0,
         [],
         "notes",
     )
 
-    env, pulse, caller, summaries, notes = await asyncio.gather(
-        env_task,
-        pulse_task,
-        caller_task,
-        summaries_task,
-        notes_task,
+    env, pulse, recent_pulses, caller, relationship, due_outcomes, summaries, notes = (
+        await asyncio.gather(
+            env_task,
+            pulse_task,
+            recent_pulses_task,
+            caller_task,
+            relationship_task,
+            due_outcomes_task,
+            summaries_task,
+            notes_task,
+        )
     )
-    return env, schedule, pulse, caller, summaries, notes
+    schedule = resolve_schedule_state(now, override=presence_override(pulse.events))
+    return (
+        env,
+        schedule,
+        pulse,
+        caller,
+        summaries,
+        notes,
+        recent_pulses,
+        relationship,
+        due_outcomes,
+    )
 
 
 def _extract_chunk_text_and_calls(chunk: Any) -> tuple[str, list[Any]]:
@@ -384,6 +494,44 @@ def _extract_chunk_text_and_calls(chunk: Any) -> tuple[str, list[Any]]:
                 if fc is not None:
                     calls.append(fc)
     return str(text), calls
+
+
+def _turn_notes(session: "CallSession", settings: Settings | None = None) -> str:
+    """Extra system-instruction text for the next Gemini request."""
+    notes: list[str] = []
+    if session.wrap_up_sent:
+        notes.append(WRAP_UP_NOTE)
+    if session.pending_event_note and not session.event_delivered:
+        max_s = float(settings.MAX_CALL_DURATION_SECONDS) if settings is not None else 900.0
+        elapsed_s = max(0.0, time.monotonic() - session.started_at)
+        if can_deliver_call_event(
+            caller_turns_count=session.caller_turns_count,
+            elapsed_seconds=elapsed_s,
+            max_duration_seconds=max_s,
+            wrap_up_sent=session.wrap_up_sent,
+            already_delivered=session.event_delivered,
+            final_guard_seconds=WRAP_UP_LEAD_SECONDS,
+        ):
+            notes.append(session.pending_event_note)
+            session.event_delivered = True
+            if session.scheduled_event is not None:
+                session.pending_world_event_emit = (
+                    session.scheduled_event.kind,
+                    session.scheduled_event.headline or session.scheduled_event.instruction_note,
+                )
+        session.pending_event_note = None
+    return "\n".join(notes)
+
+
+def _record_chat_interruption(session: "CallSession", heard: str | None) -> None:
+    """Tell Gemini's history what the caller actually heard (no-op for chats without the hook)."""
+    record = getattr(session.gemini_chat, "record_interruption", None)
+    if not callable(record):
+        return
+    try:
+        record(heard)
+    except Exception as exc:  # never let bookkeeping break a live call
+        logger.warning("Could not record interruption (call_sid=%s): %s", session.call_sid, exc)
 
 
 def _estimate_speech_seconds(text: str) -> float:
@@ -421,7 +569,13 @@ async def _finalize_session(
     session.finalized = True
 
     current_task = asyncio.current_task()
-    for task in (session.gen_task, session.silence_task, session.max_duration_task, session.reconnect_task):
+    for task in (
+        session.gen_task,
+        session.silence_task,
+        session.max_duration_task,
+        session.reconnect_task,
+        session.event_task,
+    ):
         if task is not None and not task.done() and task is not current_task:
             task.cancel()
 
@@ -447,7 +601,14 @@ async def _finalize_session(
 
     if db is not None:
         with suppress(Exception):
-            await memory.finalize_call(db, session.call_sid, transcript_snapshot)
+            finalize_kwargs: dict[str, Any] = {}
+            if session.callbacks_offered:
+                finalize_kwargs["callbacks_offered"] = True
+            if session.due_outcome_ids:
+                finalize_kwargs["delivered_outcome_ids"] = list(session.due_outcome_ids)
+            await memory.finalize_call(
+                db, session.call_sid, transcript_snapshot, **finalize_kwargs
+            )
         with suppress(Exception):
             await transition_call_status(db, session.call_sid, "completed")
 
@@ -540,14 +701,8 @@ def _schedule_max_duration_timer(
             wrap_wait = max(0.0, max_s - WRAP_UP_LEAD_SECONDS) * time_scale
             if wrap_wait > 0:
                 await asyncio.sleep(wrap_wait)
+                # The next Gemini request carries WRAP_UP_NOTE (see `_turn_notes`).
                 session.wrap_up_sent = True
-                if session.gemini_chat is not None:
-                    with suppress(Exception):
-                        # Keep wrap-up guidance internal for next turn via prompt context
-                        session.append_history(
-                            "system",
-                            "[Wrap up warmly soon; the call is approaching its 15-minute limit.]",
-                        )
 
             remaining = min(max_s, WRAP_UP_LEAD_SECONDS) * time_scale
             if remaining > 0:
@@ -573,6 +728,44 @@ def _schedule_max_duration_timer(
     session.max_duration_task = asyncio.create_task(_max_duration_worker())
 
 
+def _schedule_call_event_timer(
+    session: CallSession,
+    settings: Settings,
+    *,
+    time_scale: float = 1.0,
+) -> None:
+    if session.event_task is not None and not session.event_task.done():
+        session.event_task.cancel()
+    if session.scheduled_event is None or session.event_delivered:
+        return
+
+    event = session.scheduled_event
+
+    async def _event_worker() -> None:
+        try:
+            await asyncio.sleep(event.delay_seconds * time_scale)
+            while not session.ws_closed and not session.finalized and not session.hangup_after_speech:
+                if session.event_delivered or session.pending_event_note is not None:
+                    return
+                elapsed_s = max(0.0, time.monotonic() - session.started_at)
+                cutoff = max(
+                    0.0,
+                    (float(settings.MAX_CALL_DURATION_SECONDS) - WRAP_UP_LEAD_SECONDS) * time_scale,
+                )
+                if session.wrap_up_sent or elapsed_s >= cutoff:
+                    return
+                # Never arm during an interrupted or in-flight generation turn, and wait for >=2 caller turns.
+                gen_busy = session.gen_task is not None and not session.gen_task.done()
+                if session.caller_turns_count >= 2 and not gen_busy:
+                    session.pending_event_note = event.instruction_note
+                    return
+                await asyncio.sleep(max(0.01, min(0.5 * time_scale, 0.25)))
+        except asyncio.CancelledError:
+            return
+
+    session.event_task = asyncio.create_task(_event_worker())
+
+
 async def _stream_gemini_message(
     session: CallSession,
     message: Any,
@@ -590,6 +783,7 @@ async def _stream_gemini_message(
             async for chunk in stream:
                 delta_text, calls = _extract_chunk_text_and_calls(chunk)
                 if delta_text:
+                    session.mark("first_token")
                     for ready in chunker.feed(delta_text):
                         await sender.send_chunk(ready)
                         session.spoken_so_far = "".join(sender.spoken_parts)
@@ -658,6 +852,7 @@ async def _run_turn_generation(
         return
 
     sender = _BufferedTwilioSender(session.websocket, session.voice_mode)
+    sender.on_first_send = lambda: session.mark("first_audio")
     chunker = SentenceChunker()
     session.spoken_so_far = ""
     filler_sent = False
@@ -668,21 +863,45 @@ async def _run_turn_generation(
             await asyncio.sleep(filler_delay * time_scale)
             if not sender.spoken_parts and sender._pending is None and not session.ws_closed:
                 filler_sent = True
-                await sender.send_immediate_standalone(FILLER_LINE, is_last=False)
+                await sender.send_immediate_standalone(
+                    FILLER_LINE, is_last=False, counts_for_latency=False
+                )
         except asyncio.CancelledError:
             return
 
     filler_task = asyncio.create_task(_filler_watcher())
     try:
         effective_input = prompt_text
-        if session.wrap_up_sent:
-            effective_input = (
-                f"{prompt_text}\n\n[Internal note: wrap up the call warmly soon.]"
-            )
+        if session.wrap_up_sent and not session.notes_via_instruction:
+            # Chats without a system-instruction hook (test doubles) still get the note inline.
+            effective_input = f"{prompt_text}\n\n[Internal note: {WRAP_UP_NOTE}]"
         await asyncio.wait_for(
             _stream_gemini_message(session, effective_input, sender, chunker, db),
             timeout=turn_timeout * time_scale,
         )
+        if (
+            session.pending_world_event_emit is not None
+            and db is not None
+            and session.browser_session_id
+            and session.verified_for_session
+        ):
+            ev_thread, ev_headline = session.pending_world_event_emit
+            session.pending_world_event_emit = None
+            with suppress(Exception):
+                await db.insert_one(
+                    "browser_events",
+                    {
+                        "session_id": session.browser_session_id,
+                        "type": "world_event",
+                        "payload": WorldEventPayload(
+                            call_id=session.call_sid,
+                            thread=ev_thread,
+                            headline=ev_headline,
+                        ).model_dump(mode="json"),
+                    },
+                )
+        else:
+            session.pending_world_event_emit = None
         rem = chunker.flush_remainder()
         if rem:
             await sender.send_chunk(rem)
@@ -692,6 +911,12 @@ async def _run_turn_generation(
 
         session.consecutive_failures = 0
         session.turns_count += 1
+        if session.turns_count == 1:
+            logger.info(
+                "First turn latency (call_sid=%s, %s)",
+                session.call_sid,
+                ", ".join(f"{k}={v}" for k, v in session.latency_report().items()),
+            )
         session.append_history("assistant", spoken_text)
         session.append_transcript("marie", spoken_text)
         logger.info(
@@ -788,6 +1013,8 @@ async def handle_conversation_socket(
     await websocket.accept()
     semaphore = _get_concurrency_semaphore(settings.MAX_CONCURRENT_CALLS)
     session: CallSession | None = None
+    # True only between acquiring a concurrency permit and handing it to a CallSession.
+    permit_held = False
 
     try:
         while True:
@@ -796,6 +1023,7 @@ async def handle_conversation_socket(
             msg_type = msg.get("type")
 
             if msg_type == "setup":
+                setup_started = time.monotonic()
                 call_sid = str(msg.get("callSid") or "").strip()
                 custom = dict(msg.get("customParameters") or {})
                 call_token = str(custom.get("callToken") or "")
@@ -834,6 +1062,7 @@ async def handle_conversation_socket(
 
                 await semaphore.acquire()
                 acquired = True
+                permit_held = True
 
                 raw_phone = msg.get("to") if direction == "outbound" else msg.get("from")
                 phone = normalize_e164(str(raw_phone or ""))
@@ -869,12 +1098,51 @@ async def handle_conversation_socket(
                     mask_phone(phone or "anonymous"),
                 )
 
-                env, schedule, pulse, caller, summaries, notes = await _load_setup_context(
-                    db, phone, settings
+                (
+                    env,
+                    schedule,
+                    pulse,
+                    caller,
+                    summaries,
+                    notes,
+                    recent_pulses,
+                    relationship,
+                    due_outcomes,
+                ) = await _load_setup_context(db, phone, settings, call_sid=call_sid)
+                agenda = choose_agenda(schedule, pulse.events, relationship)
+                callbacks_offered = bool(
+                    relationship is not None and pick_callbacks(relationship)
+                )
+                due_outcome_ids = [
+                    str(item["id"]) for item in due_outcomes if item.get("id")
+                ]
+                lighting_stage = ""
+                for ev in pulse.events:
+                    if ev.get("thread") == "lighting":
+                        lighting_stage = str(ev.get("stage") or "")
+                        break
+                opening_hook = build_opening_hook(
+                    env,
+                    schedule,
+                    pulse,
+                    caller=caller,
+                    summaries=summaries,
+                    due_outcomes=due_outcomes,
                 )
                 system_prompt = build_system_prompt(
-                    env, schedule, pulse, caller, summaries, notes
+                    env,
+                    schedule,
+                    pulse,
+                    caller,
+                    summaries,
+                    notes,
+                    recent_pulses=recent_pulses,
+                    agenda=agenda,
+                    relationship=relationship,
+                    due_outcomes=due_outcomes,
+                    opening_hook=opening_hook,
                 )
+                context_ready_at = time.monotonic()
 
                 chat = None
                 try:
@@ -882,6 +1150,7 @@ async def handle_conversation_socket(
                 except Exception as exc:
                     logger.warning("Gemini chat initialization failed on setup: %s", exc)
 
+                scheduled_event = pick_call_event(schedule, pulse.events, relationship, call_sid)
                 session = CallSession(
                     call_sid=call_sid,
                     phone=phone,
@@ -892,15 +1161,27 @@ async def handle_conversation_socket(
                     voice_mode=settings.VOICE_MODE,
                     websocket=websocket,
                     acquired_semaphore=acquired,
+                    callbacks_offered=callbacks_offered,
+                    due_outcome_ids=due_outcome_ids,
+                    scheduled_event=scheduled_event,
                     tool_ctx=ToolExecutionContext(
                         call_sid=call_sid,
                         phone_number=phone,
                         browser_session_id=(
                             browser_session_id if verified_for_session else None
                         ),
+                        rapport=relationship.rapport if relationship is not None else 0,
+                        world_stage=lighting_stage,
+                        consequence_delay_seconds=settings.CONSEQUENCE_DELAY_SECONDS,
                     ),
                 )
                 _CALL_SESSIONS[call_sid] = session
+                permit_held = False  # the session now owns the permit
+                if chat is not None and hasattr(chat, "turn_notes_provider"):
+                    chat.turn_notes_provider = lambda s=session, st=settings: _turn_notes(s, st)
+                    session.notes_via_instruction = True
+                session.timings["setup"] = setup_started
+                session.timings["context_ready"] = context_ready_at
 
                 if db is not None:
                     await transition_call_status(db, call_sid, "active")
@@ -919,6 +1200,23 @@ async def handle_conversation_socket(
                                     ),
                                 },
                             )
+                        for ev in pulse.events:
+                            ev_thread = str(ev.get("thread") or "")
+                            ev_headline = str(ev.get("headline") or "").strip()
+                            if ev_thread in {"lighting", "ines", "lucas"} and ev_headline:
+                                with suppress(Exception):
+                                    await db.insert_one(
+                                        "browser_events",
+                                        {
+                                            "session_id": browser_session_id,
+                                            "type": "world_event",
+                                            "payload": WorldEventPayload(
+                                                call_id=call_sid,
+                                                thread=ev_thread,
+                                                headline=ev_headline,
+                                            ).model_dump(mode="json"),
+                                        },
+                                    )
 
                 _schedule_max_duration_timer(
                     session,
@@ -926,6 +1224,11 @@ async def handle_conversation_socket(
                     settings,
                     semaphore,
                     rest_ender,
+                    time_scale=time_scale,
+                )
+                _schedule_call_event_timer(
+                    session,
+                    settings,
                     time_scale=time_scale,
                 )
 
@@ -974,7 +1277,10 @@ async def handle_conversation_socket(
                     session.gen_task.cancel()
                     with suppress(asyncio.CancelledError):
                         await session.gen_task
+                    # The caller spoke over a reply that was still being generated.
+                    _record_chat_interruption(session, session.spoken_so_far)
 
+                session.caller_turns_count += 1
                 session.append_history("caller", voice_prompt)
                 session.append_transcript("caller", voice_prompt)
 
@@ -1001,7 +1307,13 @@ async def handle_conversation_socket(
                     with suppress(asyncio.CancelledError):
                         await session.gen_task
 
-                heard = str(msg.get("utteranceUntilInterrupt") or session.spoken_so_far or "").strip()
+                # Twilio reports exactly what was played. An empty value means nothing was heard,
+                # so only fall back to what we sent when the field is absent altogether.
+                if "utteranceUntilInterrupt" in msg:
+                    heard = str(msg.get("utteranceUntilInterrupt") or "").strip()
+                else:
+                    heard = (session.spoken_so_far or "").strip()
+                _record_chat_interruption(session, heard)
                 if heard:
                     marker_text = f"{heard} [interrupted]"
                     session.append_history("assistant", marker_text)
@@ -1037,6 +1349,21 @@ async def handle_conversation_socket(
                     return
 
             session.reconnect_task = asyncio.create_task(_wait_reconnect_then_finalize())
+    except Exception:
+        # Anything other than a normal disconnect (database error during setup, malformed
+        # frame, bug) must not leave a concurrency permit or a live session behind.
+        logger.exception(
+            "ConversationRelay socket crashed (call_sid=%s)",
+            session.call_sid if session is not None else "unknown",
+        )
+        if session is not None and not session.finalized:
+            session.ws_closed = True
+            with suppress(Exception):
+                await _finalize_session(session, db, settings, semaphore)
+        elif session is None and permit_held:
+            permit_held = False
+            semaphore.release()
+        raise
 
 
 @router.websocket("/ws/conversation")

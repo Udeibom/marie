@@ -40,6 +40,6 @@ services:
       - key: STT_MODEL
         value: nova-3-general
       - key: INTERRUPT_SENSITIVITY
-        value: medium
+        value: low
       - key: REQUIRE_PAIRING_CODE
-        value: "true"
+        value: "false"

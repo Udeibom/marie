@@ -17,7 +17,13 @@ from pydantic import BaseModel, Field
 
 from app.config import Settings, get_settings
 from app.contracts import DailyPulse, ParisEnvironment, ScheduleState, TimeOfDay
-from app.db import Database
+from app.db import Database, DatabaseError
+from app.father.world import (
+    book_progress_for,
+    build_fallback_pulse_copy,
+    events_for,
+    validate_pulse_copy,
+)
 
 logger = logging.getLogger("app.father.pulse")
 
@@ -26,7 +32,7 @@ OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 PARIS_LAT = 48.8566
 PARIS_LON = 2.3522
 WEATHER_CACHE_TTL_SECONDS = 1800.0
-WEATHER_TIMEOUT_SECONDS = 3.0
+WEATHER_TIMEOUT_SECONDS = 1.5
 
 WMO_WEATHER_MAP: dict[int, str] = {
     0: "clear sky",
@@ -219,8 +225,14 @@ async def get_paris_environment(
     )
 
 
-def resolve_schedule_state(paris_dt: datetime) -> ScheduleState:
+def resolve_schedule_state(
+    paris_dt: datetime,
+    *,
+    override: ScheduleState | None = None,
+) -> ScheduleState:
     """Resolve Marie's current location, mood, pacing hint, and presence from Paris time."""
+    if override is not None:
+        return override
     local_dt = (
         paris_dt.astimezone(PARIS_TZ)
         if paris_dt.tzinfo is not None
@@ -311,14 +323,22 @@ class _PulseGenerationSchema(BaseModel):
     book_progress: str = Field(min_length=3, max_length=120)
 
 
-def _select_fallback_pulse(paris_date: date) -> DailyPulse:
-    chosen = FALLBACK_PULSES[paris_date.toordinal() % len(FALLBACK_PULSES)]
+def _select_fallback_pulse(
+    paris_date: date,
+    *,
+    events: list[dict[str, Any]] | None = None,
+) -> DailyPulse:
+    resolved_events = list(events) if events is not None else events_for(paris_date)
+    micro_event, journal_post, book_progress = build_fallback_pulse_copy(
+        paris_date, resolved_events
+    )
     return DailyPulse(
         paris_date=paris_date,
-        micro_event=chosen["micro_event"],
-        journal_post=chosen["journal_post"],
-        book_progress=chosen["book_progress"],
+        micro_event=micro_event,
+        journal_post=journal_post,
+        book_progress=book_progress,
         source="fallback",
+        events=resolved_events,
     )
 
 
@@ -326,11 +346,41 @@ def _row_to_daily_pulse(row: dict[str, Any]) -> DailyPulse:
     return DailyPulse.model_validate(row)
 
 
+def _is_missing_events_column_error(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return "events" in message and (
+        "pgrst204" in message
+        or "column" in message
+        or "schema cache" in message
+        or "does not exist" in message
+    )
+
+
+async def get_recent_daily_pulses(
+    paris_date: date,
+    db: Database | None,
+    *,
+    limit: int = 3,
+) -> list[DailyPulse]:
+    """Load the most recent prior daily pulses (newest first) for prompt context."""
+    if db is None:
+        return []
+    rows = await db.select(
+        "daily_pulses",
+        operators=(("paris_date", "lt", paris_date.isoformat()),),
+        order_by="paris_date",
+        desc=True,
+        limit=limit,
+    )
+    return [_row_to_daily_pulse(row) for row in rows]
+
+
 async def _generate_pulse_with_gemini(
     paris_date: date,
     recent_pulses: list[dict[str, Any]],
     settings: Settings,
     *,
+    events: list[dict[str, Any]],
     gemini_client: Any = None,
 ) -> DailyPulse:
     api_key = settings.GEMINI_API_KEY.strip()
@@ -343,21 +393,26 @@ async def _generate_pulse_with_gemini(
     ]
     history_block = "\n".join(history_lines) if history_lines else "- None yet; start gently."
     weekday = paris_date.strftime("%A")
+    expected_progress = book_progress_for(paris_date)
+    events_json = json.dumps(events, ensure_ascii=False)
 
     prompt = (
         f"Generate today's fictional daily slice for Marie Moreau in Paris.\n"
         f"Date: {paris_date.isoformat()} ({weekday}).\n"
         "Character facts: 28, coordinator at a Le Marais contemporary art foundation, "
-        "working on an exhibition with demanding photographer Benoît, best friend Inès is "
-        "pregnant in Vincennes, ex Lucas in Lyon (Marie still practices his blanquette de veau), "
+        "working on an exhibition with demanding photographer Benoît, best friend Inès in "
+        "Vincennes, ex Lucas in Lyon (Marie still practices his blanquette de veau), "
         "reading Romain Gary's 'La Vie devant soi', lives near Père Lachaise.\n"
-        f"Previous pulses (oldest/newest):\n{history_block}\n\n"
+        f"Authoritative today events (JSON source of truth):\n{events_json}\n"
+        f"Authoritative book_progress: {expected_progress}\n"
+        f"Previous pulses (newest first):\n{history_block}\n\n"
         "Strict rules:\n"
         "1. Fictional personal everyday moments ONLY. No real people, no real news, no named real incidents.\n"
-        "2. Stay consistent with previous pulses and advance the exhibition or personal threads by at most one small step.\n"
-        "3. micro_event: 1-2 sentences in third person about what happened to Marie today.\n"
-        "4. journal_post: 2 sentences in first person, casual warm voice.\n"
-        "5. book_progress: short string like 'page 112 of La Vie devant soi'.\n"
+        "2. Word ONLY the events present in today's authoritative events JSON. Do NOT invent new events, false alarms, births, or texts that are not in the JSON.\n"
+        "3. Respect the exact birth_state in the `ines` event (`not_born` means the baby is NOT born yet).\n"
+        "4. micro_event: 1-2 sentences in third person summarizing today's events.\n"
+        "5. journal_post: 2 sentences in first person, casual warm voice.\n"
+        f"6. book_progress: MUST be '{expected_progress}'.\n"
         "Return JSON matching the schema."
     )
 
@@ -374,12 +429,20 @@ async def _generate_pulse_with_gemini(
     )
     raw_text = (getattr(response, "text", None) or "").strip()
     parsed = _PulseGenerationSchema.model_validate(json.loads(raw_text))
+    micro_event = parsed.micro_event.strip()
+    journal_post = parsed.journal_post.strip()
+    book_progress = parsed.book_progress.strip()
+
+    if not validate_pulse_copy(micro_event, journal_post, book_progress, paris_date, events):
+        raise ValueError("Generated pulse failed deterministic world validation")
+
     return DailyPulse(
         paris_date=paris_date,
-        micro_event=parsed.micro_event.strip(),
-        journal_post=parsed.journal_post.strip(),
-        book_progress=parsed.book_progress.strip(),
+        micro_event=micro_event,
+        journal_post=journal_post,
+        book_progress=book_progress,
         source="gemini",
+        events=list(events),
     )
 
 
@@ -409,32 +472,48 @@ async def get_or_create_daily_pulse(
     else:
         recent = []
 
+    today_events = events_for(paris_date)
     try:
         candidate = await _generate_pulse_with_gemini(
             paris_date,
             recent,
             resolved,
+            events=today_events,
             gemini_client=gemini_client,
         )
     except Exception as exc:
-        logger.warning("Gemini daily pulse generation failed, using fallback: %s", exc)
-        candidate = _select_fallback_pulse(paris_date)
+        logger.warning("Gemini daily pulse generation failed/rejected, using fallback: %s", exc)
+        candidate = _select_fallback_pulse(paris_date, events=today_events)
 
     if db is None:
         return candidate
 
-    await db.upsert(
-        "daily_pulses",
-        {
-            "paris_date": date_iso,
-            "micro_event": candidate.micro_event,
-            "journal_post": candidate.journal_post,
-            "book_progress": candidate.book_progress,
-            "source": candidate.source,
-        },
-        on_conflict="paris_date",
-        ignore_duplicates=True,
-    )
+    row_payload: dict[str, Any] = {
+        "paris_date": date_iso,
+        "micro_event": candidate.micro_event,
+        "journal_post": candidate.journal_post,
+        "book_progress": candidate.book_progress,
+        "source": candidate.source,
+        "events": candidate.events,
+    }
+    try:
+        await db.upsert(
+            "daily_pulses",
+            row_payload,
+            on_conflict="paris_date",
+            ignore_duplicates=True,
+        )
+    except DatabaseError as exc:
+        if not _is_missing_events_column_error(exc):
+            raise
+        logger.warning("daily_pulses.events column missing; saving legacy row without events")
+        legacy_payload = {k: v for k, v in row_payload.items() if k != "events"}
+        await db.upsert(
+            "daily_pulses",
+            legacy_payload,
+            on_conflict="paris_date",
+            ignore_duplicates=True,
+        )
     persisted = await db.select_one("daily_pulses", filters={"paris_date": date_iso})
     if persisted is not None:
         return _row_to_daily_pulse(persisted)

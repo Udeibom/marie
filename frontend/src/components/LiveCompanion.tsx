@@ -15,6 +15,8 @@ interface LiveCompanionProps {
   currentCall: CurrentCallResponse | null;
   events: BrowserEvent[];
   connectionState: EventStreamState;
+  backendReady?: boolean;
+  wakingUp?: boolean;
   onCallInitiated: () => void;
 }
 
@@ -62,6 +64,8 @@ export function LiveCompanion({
   currentCall,
   events,
   connectionState,
+  backendReady = true,
+  wakingUp = false,
   onCallInitiated,
 }: LiveCompanionProps) {
   const phoneInputId = useId();
@@ -124,6 +128,18 @@ export function LiveCompanion({
     .map((ev) => ev.payload);
   const latestThreeNotes = liveNotes.slice(-3).reverse();
 
+  const liveThreads = events
+    .filter((ev): ev is Extract<BrowserEvent, { type: "world_event" }> => ev.type === "world_event")
+    .map((ev) => ev.payload)
+    .slice(-3)
+    .reverse();
+
+  const liveMemoryNotes = events
+    .filter((ev): ev is Extract<BrowserEvent, { type: "memory_note" }> => ev.type === "memory_note")
+    .map((ev) => ev.payload)
+    .slice(-3)
+    .reverse();
+
   const validatePhoneValue = (value: string): string | null => {
     const trimmed = value.trim();
     if (!trimmed) {
@@ -148,6 +164,9 @@ export function LiveCompanion({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (!backendReady) {
+      return;
+    }
     setSubmitError(null);
     setPhoneTouched(true);
 
@@ -408,6 +427,23 @@ export function LiveCompanion({
                 )}
               </div>
 
+              {wakingUp && !backendReady && (
+                <div
+                  role="status"
+                  className="bg-surface-container-high border border-primary/40 rounded-sm p-gutter-md flex items-center gap-gutter-sm"
+                >
+                  <span
+                    className="material-symbols-outlined text-[18px] text-primary animate-spin shrink-0"
+                    aria-hidden="true"
+                  >
+                    progress_activity
+                  </span>
+                  <p className="font-body text-body-md text-on-surface">
+                    Waking Marie up… the call button will unlock as soon as Paris answers.
+                  </p>
+                </div>
+              )}
+
               {/* Submission Alert Banner */}
               {submitError && (
                 <div
@@ -430,13 +466,19 @@ export function LiveCompanion({
 
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={submitting || !backendReady}
                 className="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-3 rounded bg-primary text-on-primary font-label text-label-lg transition-colors duration-state-change hover:bg-primary-container disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
               >
                 <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
                   phone_in_talk
                 </span>
-                <span>{submitting ? "Requesting call…" : "Have Marie call me"}</span>
+                <span>
+                  {submitting
+                    ? "Requesting call…"
+                    : wakingUp && !backendReady
+                      ? "Waking Marie up…"
+                      : "Have Marie call me"}
+                </span>
               </button>
             </form>
           </div>
@@ -574,6 +616,48 @@ export function LiveCompanion({
                 </div>
               )}
             </div>
+
+            {/* Active Paris Threads & "Marie noted..." cards */}
+            {(liveThreads.length > 0 || liveMemoryNotes.length > 0) && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-gutter-md">
+                {liveThreads.length > 0 && (
+                  <div className="bg-surface-container-low border border-outline-variant rounded p-gutter-md flex flex-col gap-2">
+                    <h4 className="font-title text-title-sm text-on-surface">
+                      Today&apos;s Paris threads
+                    </h4>
+                    <ul className="flex flex-col gap-1.5">
+                      {liveThreads.map((ev, idx) => (
+                        <li
+                          key={`${ev.thread}-${idx}`}
+                          className="font-body text-body-sm text-on-surface-variant"
+                        >
+                          <span className="font-mono text-mono-sm text-secondary uppercase mr-1.5">
+                            {ev.thread}
+                          </span>
+                          <span>{ev.headline}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {liveMemoryNotes.length > 0 && (
+                  <div className="bg-surface-container-low border border-outline-variant rounded p-gutter-md flex flex-col gap-2">
+                    <h4 className="font-title text-title-sm text-on-surface">Marie noted…</h4>
+                    <ul className="flex flex-col gap-1.5">
+                      {liveMemoryNotes.map((item, idx) => (
+                        <li
+                          key={`${item.text}-${idx}`}
+                          className="font-body text-body-sm text-on-surface-variant"
+                        >
+                          {item.text}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </div>

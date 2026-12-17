@@ -26,6 +26,7 @@ const SAMPLE_PROFILE: CallerProfile = {
   city: "Lagos",
   french_level: "intermediate",
   life_facts: ["Plays piano"],
+  open_loops: ["Tell Marie how the gallery opening went"],
   calls: [{ date: "2026-12-10T18:00:00Z", summary: "Practised café French." }],
   last_called_at: "2026-12-10T18:00:00Z",
 };
@@ -93,6 +94,7 @@ describe("ArchiveDrawer", () => {
     await userEvent.click(screen.getByRole("tab", { name: /What Marie remembers/i }));
     expect(screen.getByText("Caleb")).toBeInTheDocument();
     expect(screen.getByText("Plays piano")).toBeInTheDocument();
+    expect(screen.getByText("Tell Marie how the gallery opening went")).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: /Reset what Marie remembers/i }));
     expect(onReset).not.toHaveBeenCalled();
@@ -107,6 +109,7 @@ describe("ArchiveDrawer", () => {
         profile={null}
         hasVerifiedCall={false}
         journal={SAMPLE_JOURNAL}
+        headlineEvents={[{ thread: "lighting", headline: "Benoît argued over warm tungsten spots." }]}
         onResetMemory={onReset}
       />
     );
@@ -116,8 +119,9 @@ describe("ArchiveDrawer", () => {
 
     await userEvent.click(screen.getByRole("tab", { name: /Marie's stories/i }));
     const storiesPanel = screen.getByRole("tabpanel", { name: /Marie's stories/i });
+    expect(within(storiesPanel).getByText(/Benoît argued over warm tungsten spots/i)).toBeInTheDocument();
     const items = within(storiesPanel).getAllByRole("listitem");
-    expect(items[0]).toHaveTextContent("2026-12-08");
-    expect(items[1]).toHaveTextContent("2026-12-10");
+    expect(items.some((el) => el.textContent?.includes("2026-12-08"))).toBe(true);
+    expect(items.some((el) => el.textContent?.includes("2026-12-10"))).toBe(true);
   });
 });

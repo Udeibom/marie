@@ -5,6 +5,7 @@ interface ParisWindowProps {
   status: ParisStatusResponse | null;
   loading: boolean;
   error: string | null;
+  wakingUp?: boolean;
   onRetry: () => void;
 }
 
@@ -69,7 +70,7 @@ function getWeatherIcon(weather: string | null | undefined, timeOfDay: string): 
   return "wb_sunny";
 }
 
-export function ParisWindow({ status, loading, error, onRetry }: ParisWindowProps) {
+export function ParisWindow({ status, loading, error, wakingUp = false, onRetry }: ParisWindowProps) {
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
   useEffect(() => {
@@ -117,10 +118,12 @@ export function ParisWindow({ status, loading, error, onRetry }: ParisWindowProp
               </span>
               <div className="flex flex-col gap-1">
                 <p className="font-title text-title-md text-on-surface">
-                  Looking toward Père Lachaise…
+                  {wakingUp ? "Waking Marie up…" : "Looking toward Père Lachaise…"}
                 </p>
                 <p className="font-body text-body-md text-on-surface-variant">
-                  Checking Marie&apos;s current time, weather, and whereabouts in Paris.
+                  {wakingUp
+                    ? "The Paris line is starting up—hang tight for a few seconds."
+                    : "Checking Marie's current time, weather, and whereabouts in Paris."}
                 </p>
               </div>
             </div>
@@ -280,8 +283,9 @@ export function ParisWindow({ status, loading, error, onRetry }: ParisWindowProp
           {/* Explainer & AI Disclosure + Primary Jump CTA */}
           <div className="flex flex-col gap-gutter-md pt-gutter-sm border-t border-outline-variant/60">
             <p className="font-body text-body-lg text-on-surface-variant text-pretty max-w-prose">
-              Marie is a fictional Parisian living in a persistent world. Call her, get to know her,
-              practise French, and come back to see what&apos;s changed.
+              She remembers you. Paris moves on. Marie is a fictional Parisian living on real Paris
+              time—call her, practise French, give her advice on her life, and call back later to
+              see what happened.
             </p>
 
             <div className="flex flex-wrap items-center justify-between gap-gutter-md">

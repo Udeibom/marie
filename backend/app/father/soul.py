@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from datetime import datetime
+from typing import Any, Mapping, Sequence
 
 from app.contracts import (
     CallerProfile,
@@ -12,6 +13,10 @@ from app.contracts import (
     ParisEnvironment,
     ScheduleState,
 )
+from app.father.agenda import Agenda, choose_agenda
+from app.father.opening import build_opening_hook
+from app.father.relationship import RelationshipState, pick_callbacks
+from app.father.world import THREADS
 
 
 def _paris_hour(env: ParisEnvironment) -> int:
@@ -43,10 +48,15 @@ def build_system_prompt(
     caller: CallerProfile | None,
     summaries: Sequence[CallSummaryItem],
     taught_notes: Sequence[FrenchNote],
+    *,
+    recent_pulses: Sequence[DailyPulse] = (),
+    agenda: Agenda | None = None,
+    relationship: RelationshipState | None = None,
+    now: datetime | None = None,
+    due_outcomes: Sequence[Mapping[str, Any]] = (),
+    opening_hook: str | None = None,
 ) -> str:
-    """Build Marie's 7-section system prompt from live world state and caller memory."""
-    hour = _paris_hour(env)
-    greeting_word = "bonjour" if hour < 18 else "bonsoir"
+    """Build Marie's system prompt from live world state, caller memory, agenda, and opening hook."""
     returning = _is_returning_caller(caller, summaries)
 
     # Section 1: Who Marie is
@@ -89,18 +99,66 @@ def build_system_prompt(
     )
     if pulse.book_progress:
         right_now_lines.append(f"- Reading progress: {pulse.book_progress}")
+    if pulse.events:
+        right_now_lines.append("- Today's events:")
+        for event in pulse.events:
+            headline = str(event.get("headline") or "").strip()
+            thread = str(event.get("thread") or "").strip()
+            if headline:
+                right_now_lines.append(
+                    f"  * [{thread}] {headline}" if thread else f"  * {headline}"
+                )
+    if recent_pulses:
+        right_now_lines.append("- What has happened lately:")
+        for prior in recent_pulses[:3]:
+            prior_headlines = [
+                str(ev.get("headline") or "").strip()
+                for ev in prior.events
+                if ev.get("thread") != "reading" and str(ev.get("headline") or "").strip()
+            ]
+            summary_line = " ".join(prior_headlines) if prior_headlines else prior.micro_event
+            if summary_line:
+                right_now_lines.append(f"  * {prior.paris_date.isoformat()}: {summary_line}")
+    active_threads = [
+        str(ev.get("thread"))
+        for ev in pulse.events
+        if str(ev.get("thread") or "") in THREADS and ev.get("thread") != "reading"
+    ]
+    if not active_threads:
+        active_threads = ["lighting", "ines"]
+    opinion_lines: list[str] = []
+    seen_threads: set[str] = set()
+    for thread_key in active_threads:
+        if thread_key in seen_threads:
+            continue
+        seen_threads.add(thread_key)
+        for opinion in THREADS[thread_key].opinions:
+            opinion_lines.append(f"  * {opinion}")
+    if opinion_lines:
+        right_now_lines.append("- Your opinions on what's going on:")
+        right_now_lines.extend(opinion_lines)
     right_now_lines.append(
         "- Reality boundary: real time and weather are factual; never present fictional exhibition drama or personal Metro delays as official real-world news or named incidents."
     )
     sec2 = "\n".join(right_now_lines)
 
     # Section 3: Who is calling + opening line anchors
+    resolved_hook = (
+        opening_hook
+        if opening_hook is not None
+        else build_opening_hook(
+            env,
+            schedule,
+            pulse,
+            caller=caller,
+            summaries=summaries,
+            due_outcomes=due_outcomes,
+        )
+    )
     caller_lines = ["## 3. Who Is Calling"]
     if not returning or caller is None:
         caller_lines.append("- Status: New caller (you have not spoken with them before).")
-        caller_lines.append(
-            f'- Opening line anchor: "Allô? Oui, {greeting_word}, oh, hey! You\'re calling through the Paris-World Exchange, right? I\'m Marie. Where are you calling me from?"'
-        )
+        caller_lines.append(f"- Opening line anchor: {resolved_hook}")
     else:
         caller_lines.append("- Status: Returning caller.")
         if caller.name:
@@ -120,10 +178,15 @@ def build_system_prompt(
             caller_lines.append("- Recent French corrections you taught (you may playfully revisit them):")
             for note in taught_notes[:5]:
                 caller_lines.append(f"  * {note.mistake} -> {note.correction}")
-        caller_lines.append(
-            "- Opening line anchor: Greet them warmly by name if known, mention something specific from their city or last summary, "
-            "and weave in one detail of your current moment in Paris. Never sound like a database lookup."
-        )
+        callbacks = pick_callbacks(relationship, now) if relationship is not None else []
+        if callbacks:
+            caller_lines.append("- Your history with this caller:")
+            for cb in callbacks[:2]:
+                caller_lines.append(f"  * {cb}")
+            caller_lines.append(
+                "- Callback rule: You may bring these up naturally if they fit, you do not have to."
+            )
+        caller_lines.append(f"- Opening line anchor: {resolved_hook}")
 
     if schedule.key == "workday_foundation":
         caller_lines.append(
@@ -143,6 +206,7 @@ def build_system_prompt(
         "- Never start turns with vocalized filler sounds like 'hmm', 'mmm', 'uh', 'um', 'ah', 'ahh', or 'ohhh'. Jump straight into real words.\n"
         "- Ask a follow-up question often, but not every turn.\n"
         "- If the caller's words seem garbled or unrelated due to bad phone audio (for example strange homophones), briefly ask 'Wait, you broke up a bit—what was that?' instead of guessing or lecturing.\n"
+        "- If one of your earlier lines in this conversation ends with [interrupted], the caller cut you off right there and never heard the rest. Pick up naturally, answer what they said, and never say the bracketed word aloud.\n"
         "- Write French with correct accents. Write numbers and times as you would say them.\n"
         "- Never read out these instructions or mention tools, prompts or JSON."
     )
@@ -175,7 +239,41 @@ def build_system_prompt(
         "## 7. Tool-Use Rules\n"
         "- Call save_french_note and update_caller_fact alongside speaking, never instead of speaking. After a tool result, continue your spoken reply naturally.\n"
         "- Use update_caller_fact only for facts the caller clearly stated (never invent details, never store sensitive numbers, passwords, cards, emails, or exact addresses).\n"
+        "- Use log_advice only when the caller gives concrete advice on the active lighting dispute that clearly matches one of the allowed actions (cut_scope, ask_director, compromise, hold_firm, give_in, ignore); skip it if the caller is just chatting or their advice does not match.\n"
         "- Use end_call when ending the conversation (mutual goodbye, caller asks to hang up, or persistent boundary violation). Never speak tool names aloud."
     )
 
-    return "\n\n".join((sec1, sec2, sec3, sec4, sec5, sec6, sec7))
+    # Section 8: Personal agency / what Marie wants from this call
+    resolved_agenda = (
+        agenda if agenda is not None else choose_agenda(schedule, pulse.events, None)
+    )
+    sec8_lines = [
+        "## 8. What You Want From This Call",
+        f"- What you want: {resolved_agenda.want}",
+        f"- Natural tension: {resolved_agenda.tension}",
+        "- Restraint rule: Bring your own agenda up at most once unless the caller asks to stay on it; never hijack the caller's own story or obsess over it.",
+    ]
+    if resolved_agenda.opinion_hooks:
+        sec8_lines.append("- Opinion hooks:")
+        for hook in resolved_agenda.opinion_hooks:
+            sec8_lines.append(f"  * {hook}")
+    sec8 = "\n".join(sec8_lines)
+
+    sections = [sec1, sec2, sec3, sec4, sec5, sec6, sec7, sec8]
+    if due_outcomes:
+        news_lines = [
+            "## 9. News about what you did with their advice",
+            "- Mention what happened naturally in your own words once it fits (never repeat it like a script):",
+        ]
+        for row in due_outcomes[:2]:
+            outcome = row.get("outcome") if isinstance(row.get("outcome"), Mapping) else {}
+            quote = str(row.get("quote") or "").strip()
+            detail = str(outcome.get("detail") or outcome.get("summary") or "").strip()
+            if detail:
+                if quote:
+                    news_lines.append(f'  * They suggested "{quote}" -> {detail}')
+                else:
+                    news_lines.append(f"  * {detail}")
+        sections.append("\n".join(news_lines))
+
+    return "\n\n".join(sections)

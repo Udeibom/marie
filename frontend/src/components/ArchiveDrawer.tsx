@@ -1,11 +1,12 @@
 import { KeyboardEvent, useRef, useState } from "react";
-import type { CallerProfile, DailyPulse, FrenchNote } from "../lib/api";
+import type { CallerProfile, DailyPulse, FrenchNote, ParisHeadlineEvent } from "../lib/api";
 
 interface ArchiveDrawerProps {
   notes: FrenchNote[];
   profile: CallerProfile | null;
   hasVerifiedCall: boolean;
   journal: DailyPulse[];
+  headlineEvents?: ParisHeadlineEvent[];
   onResetMemory: () => Promise<void>;
 }
 
@@ -36,6 +37,7 @@ export function ArchiveDrawer({
   profile,
   hasVerifiedCall,
   journal,
+  headlineEvents = [],
   onResetMemory,
 }: ArchiveDrawerProps) {
   const [activeTab, setActiveTab] = useState<TabKey>("notebook");
@@ -315,6 +317,20 @@ export function ArchiveDrawer({
                   </div>
                 </div>
 
+                {/* Open Threads & Promises */}
+                {profile.open_loops && profile.open_loops.length > 0 && (
+                  <div className="bg-surface-container border border-outline-variant rounded p-gutter-lg flex flex-col gap-gutter-md">
+                    <h3 className="font-title text-title-lg text-on-surface">
+                      Ongoing threads &amp; promises
+                    </h3>
+                    <ul className="flex flex-col gap-gutter-sm font-body text-body-md text-on-surface-variant list-disc pl-5">
+                      {profile.open_loops.map((loop, idx) => (
+                        <li key={`${loop}-${idx}`}>{loop}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
                 {/* Destructive Reset Action */}
                 <div className="flex flex-wrap items-center justify-between gap-gutter-md bg-surface-container-low border border-error/30 rounded p-gutter-md">
                   <p className="font-body text-body-md text-on-surface-variant">
@@ -341,6 +357,27 @@ export function ArchiveDrawer({
             hidden={activeTab !== "stories"}
             className="flex flex-col gap-gutter-lg"
           >
+            {headlineEvents.length > 0 && (
+              <div className="bg-surface-container border border-outline-variant rounded p-gutter-lg flex flex-col gap-gutter-sm">
+                <h3 className="font-title text-title-md text-on-surface">
+                  Today&apos;s headlines in Marie&apos;s life
+                </h3>
+                <ul className="flex flex-col gap-1.5">
+                  {headlineEvents.map((ev, idx) => (
+                    <li
+                      key={`${ev.thread}-${idx}`}
+                      className="font-body text-body-md text-on-surface-variant"
+                    >
+                      <span className="font-mono text-mono-sm text-secondary uppercase mr-2">
+                        {ev.thread}
+                      </span>
+                      <span>{ev.headline}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
             {oldestFirstJournal.length === 0 ? (
               <div className="bg-surface-container border border-dashed border-outline-variant rounded p-gutter-xl text-center">
                 <p className="font-body text-body-lg text-on-surface-variant">

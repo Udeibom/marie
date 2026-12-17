@@ -1,8 +1,10 @@
 # Paris-World Voice Exchange
 
-**Call Marie Moreau (28, living near Père Lachaise, working at a Le Marais art foundation) on a real phone line to chat in English and French and build a live French notebook.**
+**She remembers you. Paris moves on.**
 
-> **Honest AI Disclosure:** Paris-World is an interactive fiction powered by AI. Every inbound and outbound call begins with a spoken Twilio `<Say>` disclosure (*"Welcome to Paris-World, an interactive fiction. Marie is a fictional character, voiced by AI. Connecting you now."*) before connecting, and the website displays the same disclosure in the hero and outbound consent checkbox. Inside the conversation, Marie stays in character.
+Call Marie Moreau (28, living near Père Lachaise, working at a Le Marais art foundation) on a real phone line to chat in English and French, build a live French notebook, and watch her Paris world keep moving between calls.
+
+> **Honest AI Disclosure:** Paris-World is an interactive fiction powered by AI. The website displays the AI disclosure in the hero, privacy section, and outbound consent checkbox before every web-initiated call; optional spoken Twilio `<Say>` disclosures (`DISCLOSURE_FIRST`, `DISCLOSURE_RETURNING`) are configurable in environment variables. Inside the conversation, Marie stays in character by default, while `soul.py` follows your configured identity rule (`never break fiction` in the current branch—see `docs/AI_DISCLOSURE.md`).
 
 ---
 

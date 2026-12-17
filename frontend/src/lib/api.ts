@@ -7,6 +7,11 @@ export interface PublicConfigResponse {
   require_pairing_code: boolean;
 }
 
+export interface ParisHeadlineEvent {
+  thread: string;
+  headline: string;
+}
+
 export interface ParisStatusResponse {
   date: string;
   weekday: string;
@@ -18,6 +23,7 @@ export interface ParisStatusResponse {
   presence_emoji: string;
   micro_event: string;
   book_progress: string | null;
+  headline_events?: ParisHeadlineEvent[];
 }
 
 export interface DailyPulse {
@@ -26,6 +32,7 @@ export interface DailyPulse {
   journal_post: string;
   book_progress: string | null;
   source: "gemini" | "fallback";
+  events?: Array<{ thread?: string; headline?: string }>;
   created_at?: string | null;
 }
 
@@ -61,6 +68,7 @@ export interface CallerProfile {
   city: string | null;
   french_level: FrenchLevel;
   life_facts: string[];
+  open_loops?: string[];
   calls: CallSummaryItem[];
   last_called_at: string | null;
 }
@@ -103,6 +111,18 @@ export type BrowserEvent =
         call_id: string;
         status: "ringing" | "answered" | "failed" | "busy" | "no-answer";
       };
+      created_at?: string;
+    }
+  | {
+      id: number;
+      type: "world_event";
+      payload: { call_id: string; thread: string; headline: string };
+      created_at?: string;
+    }
+  | {
+      id: number;
+      type: "memory_note";
+      payload: { call_id: string; text: string; kind?: string };
       created_at?: string;
     };
 

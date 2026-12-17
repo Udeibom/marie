@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     GLOBAL_DAILY_MINUTES_LIMIT: int = Field(default=240, ge=1)
     MAX_CALL_DURATION_SECONDS: int = Field(default=900, ge=60)
     MAX_CONCURRENT_CALLS: int = Field(default=3, ge=1)
+    CONSEQUENCE_DELAY_SECONDS: int = Field(default=180, ge=0)
     OUTBOUND_ALLOWED_COUNTRY_CODES: str = ""
     KILL_SWITCH: bool = False
 

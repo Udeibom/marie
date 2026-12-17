@@ -531,7 +531,9 @@ async def test_lifespan_startup_sets_db_ready_when_schema_present(
     with TestClient(app) as client:
         resp = client.get("/health")
         assert resp.status_code == 200
-        assert resp.json() == {"status": "ok", "db": True}
+        body = resp.json()
+        assert body["status"] == "ok"
+        assert body["db"] is True
 
 
 # ---------------------------------------------------------------------------

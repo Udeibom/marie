@@ -91,6 +91,16 @@ describe("LiveCompanion", () => {
         events={[
           { id: 1, type: "call_started", payload: { call_id: "pub-123" } },
           noteEvent,
+          {
+            id: 3,
+            type: "world_event",
+            payload: { call_id: "pub-123", thread: "lighting", headline: "Benoît asked for tungsten spots." },
+          },
+          {
+            id: 4,
+            type: "memory_note",
+            payload: { call_id: "pub-123", text: "Lives near Ikeja", kind: "fact" },
+          },
         ]}
         connectionState="reconnecting"
         onCallInitiated={onCallInitiated}
@@ -100,6 +110,8 @@ describe("LiveCompanion", () => {
     expect(screen.getByText(/Connected with Marie/i)).toBeInTheDocument();
     expect(screen.getByText("je suis chaud")).toBeInTheDocument();
     expect(screen.getByText("j'ai chaud")).toBeInTheDocument();
+    expect(screen.getByText(/Benoît asked for tungsten spots/i)).toBeInTheDocument();
+    expect(screen.getByText(/Lives near Ikeja/i)).toBeInTheDocument();
     expect(screen.getByText(/Reconnecting live updates/i)).toBeInTheDocument();
   });
 });

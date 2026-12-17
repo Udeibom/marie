@@ -28,6 +28,7 @@ export function App() {
   const [statusError, setStatusError] = useState<string | null>(null);
 
   const [config, setConfig] = useState<PublicConfigResponse | null>(null);
+  const [wakingUp, setWakingUp] = useState(false);
   const [currentCall, setCurrentCall] = useState<CurrentCallResponse | null>(null);
   const [notes, setNotes] = useState<FrenchNote[]>([]);
   const [profile, setProfile] = useState<CallerProfile | null>(null);
@@ -73,34 +74,53 @@ export function App() {
 
   useEffect(() => {
     let active = true;
+    const wakeTimer = window.setTimeout(() => {
+      if (active) {
+        setWakingUp(true);
+      }
+    }, 4000);
 
     async function bootstrap() {
-      await loadParisStatus();
-
       try {
-        const [cfg, jrn] = await Promise.all([fetchConfig(), fetchParisJournal()]);
-        if (active) {
-          setConfig(cfg);
-          setJournal(jrn.entries);
-        }
-      } catch {
-        // Handled via status error banner if backend is unreachable
-      }
+        const statusPromise = loadParisStatus();
+        const configPromise = fetchConfig()
+          .then((cfg) => {
+            if (active) setConfig(cfg);
+          })
+          .catch(() => {
+            // Handled by waking state / retry
+          });
+        const journalPromise = fetchParisJournal()
+          .then((jrn) => {
+            if (active) setJournal(jrn.entries);
+          })
+          .catch(() => {
+            // Handled by status error banner if backend stays unreachable
+          });
+        const sessionPromise = ensureSession()
+          .then(async () => {
+            if (active) {
+              setSessionReady(true);
+              await loadPrivateData();
+            }
+          })
+          .catch(() => {
+            // Session creation will retry on next load
+          });
 
-      try {
-        await ensureSession();
+        await Promise.all([statusPromise, configPromise, journalPromise, sessionPromise]);
+      } finally {
+        window.clearTimeout(wakeTimer);
         if (active) {
-          setSessionReady(true);
-          await loadPrivateData();
+          setWakingUp(false);
         }
-      } catch {
-        // Session creation will retry on next load
       }
     }
 
     bootstrap();
     return () => {
       active = false;
+      window.clearTimeout(wakeTimer);
     };
   }, [loadParisStatus, loadPrivateData]);
 
@@ -183,7 +203,8 @@ export function App() {
         <ParisWindow
           status={status}
           loading={statusLoading}
-          error={statusError}
+          error={wakingUp ? null : statusError}
+          wakingUp={wakingUp}
           onRetry={loadParisStatus}
         />
 
@@ -192,6 +213,8 @@ export function App() {
           currentCall={currentCall}
           events={events}
           connectionState={connectionState}
+          backendReady={Boolean(config) && sessionReady}
+          wakingUp={wakingUp}
           onCallInitiated={loadPrivateData}
         />
 
@@ -200,6 +223,7 @@ export function App() {
           profile={profile}
           hasVerifiedCall={hasVerifiedCall}
           journal={journal}
+          headlineEvents={status?.headline_events}
           onResetMemory={handleResetMemory}
         />
 

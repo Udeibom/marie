@@ -93,12 +93,16 @@ def test_health_endpoint_returns_status_and_db() -> None:
     client = TestClient(app)
     resp = client.get("/health")
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok", "db": False}
+    body1 = resp.json()
+    assert body1["status"] == "ok"
+    assert body1["db"] is False
 
     app.state.db_ready = True
     resp2 = client.get("/health")
     assert resp2.status_code == 200
-    assert resp2.json() == {"status": "ok", "db": True}
+    body2 = resp2.json()
+    assert body2["status"] == "ok"
+    assert body2["db"] is True
 
 
 def test_uniform_error_format() -> None:

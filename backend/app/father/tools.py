@@ -6,14 +6,21 @@ import asyncio
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from datetime import datetime
+from typing import Any, Callable
 
 from google.genai import types
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
-from app.contracts import FrenchLevel, FrenchNotePayload, ToolResult
+from app.contracts import (
+    FrenchLevel,
+    FrenchNotePayload,
+    MemoryNotePayload,
+    ToolResult,
+)
 from app.db import Database
-from app.father import memory
+from app.father import consequences, memory
+from app.father.world import ADVICE_STANCES, THREADS
 
 logger = logging.getLogger("app.father.tools")
 
@@ -94,6 +101,61 @@ class EndCallArgs(BaseModel):
         return cleaned
 
 
+_ADVISABLE_THREADS: tuple[str, ...] = tuple(
+    key for key, td in THREADS.items() if td.advice_actions
+)
+_ALL_ADVICE_ACTIONS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        action
+        for td in THREADS.values()
+        for action in td.advice_actions
+    )
+)
+
+
+class LogAdviceArgs(BaseModel):
+    """Validated arguments for `log_advice`."""
+
+    thread: str = Field(min_length=1, max_length=40)
+    action: str = Field(min_length=1, max_length=40)
+    stance: str = Field(min_length=1, max_length=20)
+    quote: str = Field(min_length=1, max_length=180)
+
+    @field_validator("thread")
+    @classmethod
+    def _check_thread(cls, value: str) -> str:
+        cleaned = value.strip()
+        if cleaned not in _ADVISABLE_THREADS:
+            raise ValueError(f"Unsupported thread for advice: {cleaned!r}")
+        return cleaned
+
+    @field_validator("action")
+    @classmethod
+    def _check_action(cls, value: str) -> str:
+        cleaned = value.strip()
+        if cleaned not in _ALL_ADVICE_ACTIONS:
+            raise ValueError(f"Unsupported advice action: {cleaned!r}")
+        return cleaned
+
+    @field_validator("stance")
+    @classmethod
+    def _check_stance(cls, value: str) -> str:
+        cleaned = value.strip()
+        if cleaned not in ADVICE_STANCES:
+            raise ValueError(f"Unsupported stance: {cleaned!r}")
+        return cleaned
+
+    @field_validator("quote")
+    @classmethod
+    def _check_quote(cls, value: str) -> str:
+        cleaned = " ".join(value.strip().split())
+        if not cleaned:
+            raise ValueError("quote cannot be empty")
+        if contains_sensitive_content(cleaned):
+            raise ValueError("Sensitive personal data is not allowed in advice quotes")
+        return cleaned
+
+
 MARIE_FUNCTION_DECLARATIONS: tuple[types.FunctionDeclaration, ...] = (
     types.FunctionDeclaration(
         name="save_french_note",
@@ -157,11 +219,43 @@ MARIE_FUNCTION_DECLARATIONS: tuple[types.FunctionDeclaration, ...] = (
             required=["reason"],
         ),
     ),
+    types.FunctionDeclaration(
+        name="log_advice",
+        description=(
+            "Log concrete caller advice about an active personal dilemma (such as the lighting dispute) "
+            "only when it clearly fits one of the allowed actions. Call alongside speaking, never instead of speaking."
+        ),
+        parameters=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "thread": types.Schema(
+                    type=types.Type.STRING,
+                    enum=list(_ADVISABLE_THREADS),
+                    description="Thread the advice addresses.",
+                ),
+                "action": types.Schema(
+                    type=types.Type.STRING,
+                    enum=list(_ALL_ADVICE_ACTIONS),
+                    description="Closest action from that thread's menu.",
+                ),
+                "stance": types.Schema(
+                    type=types.Type.STRING,
+                    enum=list(ADVICE_STANCES),
+                    description="Marie's honest in-character stance toward trying this advice.",
+                ),
+                "quote": types.Schema(
+                    type=types.Type.STRING,
+                    description="Short sanitized paraphrase of the caller's advice (<=180 chars).",
+                ),
+            },
+            required=["thread", "action", "stance", "quote"],
+        ),
+    ),
 )
 
 
 def build_gemini_tools() -> list[types.Tool]:
-    """Return the exact three-tool Gemini Tool wrapper for Marie."""
+    """Return Marie's Gemini Tool declarations."""
     return [types.Tool(function_declarations=list(MARIE_FUNCTION_DECLARATIONS))]
 
 
@@ -177,6 +271,11 @@ class ToolExecutionContext:
     hangup_after_speech: bool = False
     end_reason: str | None = None
     pending_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    rapport: int = 0
+    world_stage: str = ""
+    consequence_delay_seconds: int = 180
+    now_provider: Callable[[], datetime] | None = None
+    logged_advice_keys: set[tuple[str, str]] = field(default_factory=set)
 
 
 async def _persist_note_bg(
@@ -212,9 +311,34 @@ async def _persist_note_bg(
         logger.warning("Background save_french_note persistence failed: %s", exc)
 
 
+async def _emit_memory_note(
+    db: Database,
+    ctx: ToolExecutionContext,
+    text: str,
+    *,
+    kind: str,
+) -> None:
+    if not ctx.browser_session_id or not text.strip():
+        return
+    payload = MemoryNotePayload(
+        call_id=ctx.call_sid,
+        text=text.strip(),
+        kind=kind,
+    ).model_dump(mode="json")
+    await db.insert_one(
+        "browser_events",
+        {
+            "session_id": ctx.browser_session_id,
+            "type": "memory_note",
+            "payload": payload,
+        },
+    )
+
+
 async def _persist_fact_bg(
     parsed: UpdateCallerFactArgs,
     phone_number: str,
+    ctx: ToolExecutionContext,
     db: Database,
 ) -> None:
     try:
@@ -226,8 +350,50 @@ async def _persist_fact_bg(
             new_fact=parsed.new_fact,
             french_level=parsed.french_level,
         )
+        note_text = _format_fact_note(parsed)
+        if note_text:
+            await _emit_memory_note(db, ctx, note_text, kind="fact")
     except Exception as exc:
         logger.warning("Background update_caller_fact persistence failed: %s", exc)
+
+
+async def _persist_advice_bg(
+    parsed: LogAdviceArgs,
+    ctx: ToolExecutionContext,
+    db: Database,
+    now_val: datetime | None,
+) -> None:
+    try:
+        assert ctx.phone_number is not None
+        await consequences.record_caller_advice(
+            db,
+            call_sid=ctx.call_sid,
+            phone_number=ctx.phone_number,
+            thread=parsed.thread,
+            action=parsed.action,
+            stance=parsed.stance,
+            quote=parsed.quote,
+            rapport_at_time=ctx.rapport,
+            stage=ctx.world_stage,
+            delay_seconds=ctx.consequence_delay_seconds,
+            now=now_val,
+        )
+        await _emit_memory_note(db, ctx, parsed.quote, kind="advice")
+    except Exception as exc:
+        logger.warning("Background log_advice persistence failed: %s", exc)
+
+
+def _format_fact_note(parsed: UpdateCallerFactArgs) -> str:
+    parts: list[str] = []
+    if parsed.name:
+        parts.append(f"Name: {parsed.name}")
+    if parsed.city:
+        parts.append(f"City: {parsed.city}")
+    if parsed.new_fact:
+        parts.append(parsed.new_fact)
+    if parsed.french_level and not parts:
+        parts.append(f"French level: {parsed.french_level}")
+    return " · ".join(parts)
 
 
 def _track_bg_task(ctx: ToolExecutionContext, coro: Any) -> None:
@@ -303,7 +469,7 @@ async def execute_tool_call(
 
             if db is not None and ctx.phone_number is not None:
                 if defer_persistence:
-                    _track_bg_task(ctx, _persist_fact_bg(parsed, ctx.phone_number, db))
+                    _track_bg_task(ctx, _persist_fact_bg(parsed, ctx.phone_number, ctx, db))
                 else:
                     await memory.update_caller_fact(
                         db,
@@ -313,12 +479,49 @@ async def execute_tool_call(
                         new_fact=parsed.new_fact,
                         french_level=parsed.french_level,
                     )
+                    note_text = _format_fact_note(parsed)
+                    if note_text:
+                        await _emit_memory_note(db, ctx, note_text, kind="fact")
             return ToolResult(ok=True)
 
         if tool_name == "end_call":
             parsed = EndCallArgs.model_validate(args_dict)
             ctx.hangup_after_speech = True
             ctx.end_reason = parsed.reason
+            return ToolResult(ok=True)
+
+        if tool_name == "log_advice":
+            parsed = LogAdviceArgs.model_validate(args_dict)
+            thread_def = THREADS.get(parsed.thread)
+            if thread_def is None or parsed.action not in thread_def.advice_actions:
+                return ToolResult(
+                    ok=False,
+                    error=f"Action {parsed.action!r} is not valid for thread {parsed.thread!r}",
+                )
+            advice_key = (parsed.thread, parsed.action)
+            if advice_key in ctx.logged_advice_keys:
+                return ToolResult(ok=True)
+
+            now_val = ctx.now_provider() if ctx.now_provider is not None else None
+            if db is not None and ctx.phone_number is not None:
+                if defer_persistence:
+                    _track_bg_task(ctx, _persist_advice_bg(parsed, ctx, db, now_val))
+                else:
+                    await consequences.record_caller_advice(
+                        db,
+                        call_sid=ctx.call_sid,
+                        phone_number=ctx.phone_number,
+                        thread=parsed.thread,
+                        action=parsed.action,
+                        stance=parsed.stance,
+                        quote=parsed.quote,
+                        rapport_at_time=ctx.rapport,
+                        stage=ctx.world_stage,
+                        delay_seconds=ctx.consequence_delay_seconds,
+                        now=now_val,
+                    )
+                    await _emit_memory_note(db, ctx, parsed.quote, kind="advice")
+            ctx.logged_advice_keys.add(advice_key)
             return ToolResult(ok=True)
 
         logger.warning("Model invoked unknown tool name: %s", tool_name)

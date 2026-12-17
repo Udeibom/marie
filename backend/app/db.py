@@ -149,7 +149,7 @@ class Database:
             raise SchemaError(
                 "Missing required database tables: "
                 + ", ".join(missing)
-                + ". Apply database/migrations/0001_init.sql before starting the backend."
+                + ". Apply the SQL files in database/migrations/ (in order) before starting the backend."
             )
 
     async def ping(self) -> bool:

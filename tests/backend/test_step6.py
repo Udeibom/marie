@@ -60,6 +60,7 @@ def test_build_system_prompt_new_vs_returning_and_weather_presence() -> None:
     assert "## 5. The Friend Rule" in new_prompt
     assert "## 6. Boundaries and Identity" in new_prompt
     assert "## 7. Tool-Use Rules" in new_prompt
+    assert "## 8. What You Want From This Call" in new_prompt
     assert "2026-12-10" in new_prompt
     assert "light drizzle" in new_prompt
     assert "bonsoir" in new_prompt
@@ -163,6 +164,7 @@ async def test_tools_validation_dedupe_cap_sensitive_rejection_and_events() -> N
         "save_french_note",
         "update_caller_fact",
         "end_call",
+        "log_advice",
     ]
 
     fake_client = _FakeSupabaseClient()
@@ -291,3 +293,29 @@ async def test_tools_validation_dedupe_cap_sensitive_rejection_and_events() -> N
     # 6. Unknown tool returns error without raising
     unknown_res = await execute_tool_call("drop_database", {}, ctx, db)
     assert unknown_res.ok is False
+
+
+def test_identity_section_keeps_the_never_break_fiction_rule() -> None:
+    env, schedule, pulse = _sample_world(weather="clear sky", local_time="20:15")
+    prompt = build_system_prompt(env, schedule, pulse, None, [], [])
+    start = prompt.index("## 6. Boundaries and Identity")
+    end = prompt.index("## 7. Tool-Use Rules")
+    section = prompt[start:end]
+
+    # The rule is: never break fiction, no matter how many times asked.
+    assert "Never break fiction" in section
+    assert "no matter how many times asked" in section
+    # Marie answers robot/real questions in-character.
+    assert "Do I sound like a robot" in section or "as a person would" in section
+
+    # The other boundaries in the section are untouched.
+    assert "hanging up" in section
+    assert "medical, legal, or financial advice" in section
+
+
+def test_spoken_rules_explain_the_interrupted_marker() -> None:
+    env, schedule, pulse = _sample_world(weather="clear sky", local_time="20:15")
+    prompt = build_system_prompt(env, schedule, pulse, None, [], [])
+    section = prompt[prompt.index("## 4. Spoken-Output Rules") : prompt.index("## 5. The Friend Rule")]
+    assert "[interrupted]" in section
+    assert "never say the bracketed word aloud" in section

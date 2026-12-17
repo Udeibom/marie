@@ -75,10 +75,20 @@ describe("useEvents", () => {
           created_at: "2026-12-10T18:00:00Z",
         },
       });
+      es.emit("world_event", {
+        id: 8,
+        type: "world_event",
+        payload: { call_id: "c1", thread: "lighting", headline: "Benoît moved two spots." },
+      });
+      es.emit("memory_note", {
+        id: 9,
+        type: "memory_note",
+        payload: { call_id: "c1", text: "Lives in Lagos", kind: "fact" },
+      });
     });
 
     expect(result.current.connectionState).toBe("open");
-    expect(result.current.events).toHaveLength(1);
+    expect(result.current.events).toHaveLength(3);
 
     act(() => {
       es.onerror?.();

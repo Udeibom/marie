@@ -57,14 +57,24 @@ class ScheduleState(BaseModel):
 
 
 class DailyPulse(BaseModel):
-    """Persistent daily micro-event, journal post, and reading progress."""
+    """Persistent daily micro-event, journal post, reading progress, and world events."""
 
     paris_date: date
     micro_event: str
     journal_post: str
     book_progress: str | None = None
     source: Literal["gemini", "fallback"] = "gemini"
+    events: list[dict[str, Any]] = Field(default_factory=list)
     created_at: datetime | None = None
+
+    @field_validator("events", mode="before")
+    @classmethod
+    def _coerce_events(cls, value: Any) -> list[dict[str, Any]]:
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return [dict(item) for item in value if isinstance(item, dict)]
+        return []
 
 
 class CallSummaryItem(BaseModel):
@@ -81,6 +91,7 @@ class CallerProfile(BaseModel):
     city: str | None = None
     french_level: FrenchLevel = "beginner"
     life_facts: list[str] = Field(default_factory=list)
+    open_loops: list[str] = Field(default_factory=list)
     calls: list[CallSummaryItem] = Field(default_factory=list)
     last_called_at: datetime | None = None
 
@@ -153,6 +164,22 @@ class CallStatusPayload(BaseModel):
         return value
 
 
+class WorldEventPayload(BaseModel):
+    """Payload for a `world_event` browser event."""
+
+    call_id: str
+    thread: str
+    headline: str
+
+
+class MemoryNotePayload(BaseModel):
+    """Payload for a `memory_note` browser event."""
+
+    call_id: str
+    text: str
+    kind: str = "fact"
+
+
 class CallStartedEvent(BaseModel):
     """SSE/DB event emitted when a paired call enters active conversation."""
 
@@ -189,8 +216,33 @@ class CallStatusEvent(BaseModel):
     created_at: datetime | None = None
 
 
+class WorldEventEvent(BaseModel):
+    """SSE/DB event emitted for a live Paris world thread update during a verified web call."""
+
+    id: int | None = None
+    type: Literal["world_event"] = "world_event"
+    payload: WorldEventPayload
+    created_at: datetime | None = None
+
+
+class MemoryNoteEvent(BaseModel):
+    """SSE/DB event emitted when Marie notes a fact or advice during a verified web call."""
+
+    id: int | None = None
+    type: Literal["memory_note"] = "memory_note"
+    payload: MemoryNotePayload
+    created_at: datetime | None = None
+
+
 BrowserEvent = Annotated[
-    Union[CallStartedEvent, FrenchNoteEvent, CallEndedEvent, CallStatusEvent],
+    Union[
+        CallStartedEvent,
+        FrenchNoteEvent,
+        CallEndedEvent,
+        CallStatusEvent,
+        WorldEventEvent,
+        MemoryNoteEvent,
+    ],
     Field(discriminator="type"),
 ]
 
@@ -230,6 +282,13 @@ class OutboundCallResponse(BaseModel):
     require_pairing_code: bool = True
 
 
+class ParisHeadlineEvent(BaseModel):
+    """Concise thread + headline item returned on `/api/paris/status`."""
+
+    thread: str
+    headline: str
+
+
 class ParisStatusResponse(BaseModel):
     """Response for `GET /api/paris/status`."""
 
@@ -243,6 +302,7 @@ class ParisStatusResponse(BaseModel):
     presence_emoji: str
     micro_event: str
     book_progress: str | None = None
+    headline_events: list[ParisHeadlineEvent] = Field(default_factory=list)
 
 
 class ErrorDetail(BaseModel):

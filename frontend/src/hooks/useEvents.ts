@@ -3,7 +3,14 @@ import type { BrowserEvent } from "../lib/api";
 
 export type EventStreamState = "idle" | "connecting" | "open" | "reconnecting";
 
-const EVENT_TYPES = ["call_started", "french_note", "call_ended", "call_status"] as const;
+const EVENT_TYPES = [
+  "call_started",
+  "french_note",
+  "call_ended",
+  "call_status",
+  "world_event",
+  "memory_note",
+] as const;
 
 export function useEvents(enabled: boolean): {
   events: BrowserEvent[];

@@ -2,7 +2,7 @@ name: Keep Render Service Alive
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch:
 
 jobs:
@@ -17,5 +17,32 @@ jobs:
             echo "PUBLIC_BASE_URL repository variable is not set; skipping."
             exit 0
           fi
-          curl -fsS --max-time 30 "${PUBLIC_BASE_URL%/}/health"
+          code=$(curl -sS -o /tmp/health.json -w "%{http_code}" --max-time 30 "${PUBLIC_BASE_URL%/}/health")
+          cat /tmp/health.json
           echo ""
+          if [ "$code" -ne 200 ]; then
+            echo "Health check failed with HTTP $code"
+            exit 1
+          fi
+
+  retry:
+    needs: ping
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wait 20s and retry /health once
+        env:
+          PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL }}
+        run: |
+          if [ -z "$PUBLIC_BASE_URL" ]; then
+            echo "PUBLIC_BASE_URL repository variable is not set; skipping."
+            exit 0
+          fi
+          sleep 20
+          code=$(curl -sS -o /tmp/health.json -w "%{http_code}" --max-time 30 "${PUBLIC_BASE_URL%/}/health")
+          cat /tmp/health.json
+          echo ""
+          if [ "$code" -ne 200 ]; then
+            echo "Retry health check failed with HTTP $code"
+            exit 1
+          fi
