@@ -44,11 +44,29 @@ from app.father.pulse import (
 from app.father.soul import build_system_prompt
 from app.father.world import paris_date_for, presence_override
 from app.father.tools import (
+    PERSISTENCE_CANCEL_REASON_CANCELLED,
+    PERSISTENCE_CANCEL_REASON_TIMEOUT,
     ToolExecutionContext,
     build_gemini_tools,
     execute_tool_call,
 )
 from app.main import mask_phone
+from app.observability import (
+    GEN_AI_OPERATION_NAME,
+    OP_EXECUTE_TOOL,
+    OP_INVOKE_AGENT,
+    PERSISTENCE_FINALIZE_TIMEOUT_MARKER,
+    TOOL_STATUS_ACCEPTED,
+    TOOL_STATUS_CANCELLED,
+    TOOL_STATUS_EXCEPTION,
+    TOOL_STATUS_FAILED,
+    TOOL_STATUS_TIMEOUT,
+    conversation_id_from_call_sid,
+    opaque_tool_call_id_from_provider_id,
+    set_span_attribute,
+    set_span_status,
+    start_span,
+)
 from app.son.chat import build_managed_chat
 from app.son.gateways import normalize_e164
 from app.son.lifecycle import (
@@ -74,6 +92,7 @@ RECONNECT_GRACE_SECONDS = 5.0
 SPEECH_CHARS_PER_SECOND = 14.0
 END_SPEECH_BUFFER_SECONDS = 1.0
 WRAP_UP_LEAD_SECONDS = 90.0
+PERSISTENCE_FINALIZE_CLEANUP_GRACE_SECONDS = 1.0
 
 WRAP_UP_NOTE = (
     "The call is close to its 15-minute limit. Wrap up warmly over your next replies "
@@ -558,6 +577,49 @@ async def _end_call_cleanly(
         await asyncio.to_thread(rest_ender, settings, session.call_sid)
 
 
+def _retrieve_task_exception(task: asyncio.Task[None]) -> None:
+    if task.done() and not task.cancelled():
+        try:
+            task.exception()
+        except Exception:
+            pass
+
+
+async def _drain_persistence_after_cancel(
+    ctx: ToolExecutionContext,
+    tasks: list[asyncio.Task[None]],
+    *,
+    reason: str,
+    grace_seconds: float,
+) -> None:
+    """Cancel persistence tasks and wait for a finite grace period.
+
+    A coroutine can suppress its own cancellation and keep running after this
+    returns. This function cannot force termination; it preserves attribution
+    so a late successful database return is never reported as succeeded.
+    """
+
+    targets = [task for task in tasks if not task.done()]
+    for task in targets:
+        ctx.persistence_cancel_reasons[id(task)] = reason
+        if reason == PERSISTENCE_CANCEL_REASON_TIMEOUT:
+            task.cancel(PERSISTENCE_FINALIZE_TIMEOUT_MARKER)
+        else:
+            task.cancel()
+    try:
+        if targets:
+            await asyncio.wait(set(targets), timeout=grace_seconds)
+    except asyncio.CancelledError:
+        for task in tasks:
+            _retrieve_task_exception(task)
+        raise
+    for task in tasks:
+        _retrieve_task_exception(task)
+    for task in targets:
+        if not task.done():
+            ctx.persistence_stragglers.add(id(task))
+
+
 async def _finalize_session(
     session: CallSession,
     db: Database | None,
@@ -593,10 +655,25 @@ async def _finalize_session(
 
     if session.tool_ctx is not None and session.tool_ctx.pending_tasks:
         pending = list(session.tool_ctx.pending_tasks)
-        with suppress(Exception):
-            await asyncio.wait_for(
-                asyncio.gather(*pending, return_exceptions=True),
-                timeout=3.0,
+        try:
+            await asyncio.wait(set(pending), timeout=3.0)
+        except asyncio.CancelledError:
+            await _drain_persistence_after_cancel(
+                session.tool_ctx,
+                pending,
+                reason=PERSISTENCE_CANCEL_REASON_CANCELLED,
+                grace_seconds=PERSISTENCE_FINALIZE_CLEANUP_GRACE_SECONDS,
+            )
+            raise
+        for task in pending:
+            _retrieve_task_exception(task)
+        still_pending = [task for task in pending if not task.done()]
+        if still_pending:
+            await _drain_persistence_after_cancel(
+                session.tool_ctx,
+                still_pending,
+                reason=PERSISTENCE_CANCEL_REASON_TIMEOUT,
+                grace_seconds=PERSISTENCE_FINALIZE_CLEANUP_GRACE_SECONDS,
             )
 
     if db is not None:
@@ -772,6 +849,9 @@ async def _stream_gemini_message(
     sender: _BufferedTwilioSender,
     chunker: SentenceChunker,
     db: Database | None,
+    *,
+    turn_state: dict[str, Any] | None = None,
+    tool_call_id_secret: str = "",
 ) -> None:
     pending_input: Any = message
     retried_503 = False
@@ -803,6 +883,8 @@ async def _stream_gemini_message(
 
         if not function_calls:
             break
+        if turn_state is not None:
+            turn_state["had_tool_call"] = True
 
         response_parts: list[types.Part] = []
         for fc in function_calls:
@@ -817,13 +899,50 @@ async def _stream_gemini_message(
                         session.browser_session_id if session.verified_for_session else None
                     ),
                 )
-            tool_result = await execute_tool_call(
-                fc_name,
-                fc_args,
-                session.tool_ctx,
-                db,
-                defer_persistence=True,
+            tool_call_id = opaque_tool_call_id_from_provider_id(
+                provider_call_id=fc_id,
+                secret=tool_call_id_secret,
             )
+            tool_attrs: dict[str, Any] = {
+                GEN_AI_OPERATION_NAME: "execute_tool",
+                "gen_ai.tool.name": fc_name,
+                "gen_ai.tool.type": "function",
+                "marie.span.kind": "tool",
+            }
+            if tool_call_id is not None:
+                tool_attrs["gen_ai.tool.call.id"] = tool_call_id
+            with start_span(
+                "gen_ai.execute_tool",
+                op=OP_EXECUTE_TOOL,
+                attributes=tool_attrs,
+            ) as tool_span:
+                try:
+                    tool_result = await execute_tool_call(
+                        fc_name,
+                        fc_args,
+                        session.tool_ctx,
+                        db,
+                        defer_persistence=True,
+                        persistence_parent_span=tool_span,
+                    )
+                except asyncio.CancelledError:
+                    if turn_state is not None and turn_state.get("cancel_reason") == "timeout":
+                        set_span_attribute(tool_span, "marie.tool.status", TOOL_STATUS_TIMEOUT)
+                        set_span_status(tool_span, ok=False)
+                    else:
+                        set_span_attribute(tool_span, "marie.tool.status", TOOL_STATUS_CANCELLED)
+                        set_span_status(tool_span, ok=True)
+                    raise
+                except Exception:
+                    set_span_attribute(tool_span, "marie.tool.status", TOOL_STATUS_EXCEPTION)
+                    set_span_status(tool_span, ok=False)
+                    raise
+                if bool(getattr(tool_result, "ok", False)):
+                    set_span_attribute(tool_span, "marie.tool.status", TOOL_STATUS_ACCEPTED)
+                    set_span_status(tool_span, ok=True)
+                else:
+                    set_span_attribute(tool_span, "marie.tool.status", TOOL_STATUS_FAILED)
+                    set_span_status(tool_span, ok=False)
             if session.tool_ctx.hangup_after_speech:
                 session.hangup_after_speech = True
             response_parts.append(
@@ -834,6 +953,8 @@ async def _stream_gemini_message(
                 )
             )
         pending_input = response_parts
+        if session.gemini_chat is not None and hasattr(session.gemini_chat, "request_kind_provider"):
+            session.gemini_chat.request_kind_provider = lambda: "tool_result"
 
 
 async def _run_turn_generation(
@@ -851,140 +972,219 @@ async def _run_turn_generation(
     if session.websocket is None or session.ws_closed:
         return
 
-    sender = _BufferedTwilioSender(session.websocket, session.voice_mode)
-    sender.on_first_send = lambda: session.mark("first_audio")
-    chunker = SentenceChunker()
-    session.spoken_so_far = ""
-    filler_sent = False
+    turn_outcome = "completed"
+    turn_attrs: dict[str, Any] = {
+        "gen_ai.operation.name": "invoke_agent",
+        "marie.span.kind": "agent",
+        "marie.turn.index": session.turns_count + 1,
+    }
+    call_sid = session.call_sid
+    secret = settings.APP_SECRET_KEY
+    if call_sid and secret:
+        turn_attrs["gen_ai.conversation.id"] = conversation_id_from_call_sid(
+            call_sid=call_sid,
+            secret=secret,
+        )
 
-    async def _filler_watcher() -> None:
-        nonlocal filler_sent
+    with start_span("invoke_agent marie", op=OP_INVOKE_AGENT, attributes=turn_attrs) as turn_span:
+        # Provide safe request-kind context for model spans created during this turn.
+        request_kind = "continuation" if session.history else "initial"
+        turn_state: dict[str, Any] = {"had_tool_call": False, "cancel_reason": None}
+        if session.gemini_chat is not None and hasattr(session.gemini_chat, "request_kind_provider"):
+            session.gemini_chat.request_kind_provider = lambda rk=request_kind: rk
+        if session.gemini_chat is not None and hasattr(session.gemini_chat, "cancel_reason_provider"):
+            session.gemini_chat.cancel_reason_provider = lambda: turn_state.get("cancel_reason")
+
+        sender = _BufferedTwilioSender(session.websocket, session.voice_mode)
+        sender.on_first_send = lambda: session.mark("first_audio")
+        chunker = SentenceChunker()
+        session.spoken_so_far = ""
+        filler_sent = False
+
+        async def _filler_watcher() -> None:
+            nonlocal filler_sent
+            try:
+                await asyncio.sleep(filler_delay * time_scale)
+                if not sender.spoken_parts and sender._pending is None and not session.ws_closed:
+                    filler_sent = True
+                    await sender.send_immediate_standalone(
+                        FILLER_LINE, is_last=False, counts_for_latency=False
+                    )
+            except asyncio.CancelledError:
+                return
+
+        filler_task = asyncio.create_task(_filler_watcher())
         try:
-            await asyncio.sleep(filler_delay * time_scale)
-            if not sender.spoken_parts and sender._pending is None and not session.ws_closed:
-                filler_sent = True
-                await sender.send_immediate_standalone(
-                    FILLER_LINE, is_last=False, counts_for_latency=False
+            effective_input = prompt_text
+            if session.wrap_up_sent and not session.notes_via_instruction:
+                # Chats without a system-instruction hook (test doubles) still get the note inline.
+                effective_input = f"{prompt_text}\n\n[Internal note: {WRAP_UP_NOTE}]"
+            gen_task = asyncio.create_task(
+                _stream_gemini_message(
+                    session,
+                    effective_input,
+                    sender,
+                    chunker,
+                    db,
+                    turn_state=turn_state,
+                    tool_call_id_secret=settings.APP_SECRET_KEY,
                 )
-        except asyncio.CancelledError:
-            return
+            )
+            try:
+                await asyncio.wait_for(asyncio.shield(gen_task), timeout=turn_timeout * time_scale)
+            except asyncio.TimeoutError:
+                # Mark timeout before cancelling the inner task so model span
+                # can distinguish timeout from normal caller interruption.
+                turn_state["cancel_reason"] = "timeout"
+                gen_task.cancel()
+                try:
+                    await gen_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    # Preserve the original timeout classification; cleanup error is
+                    # secondary and must not replace the timeout.
+                    logger.warning("Gemini task raised during timeout cleanup", exc_info=True)
+                raise
+            except asyncio.CancelledError:
+                # External interruption/cancellation: cancel inner task and propagate.
+                turn_state["cancel_reason"] = "interrupted"
+                if not gen_task.done():
+                    gen_task.cancel()
+                try:
+                    await gen_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    # Preserve the original external cancellation.
+                    logger.warning("Gemini task raised during cancellation cleanup", exc_info=True)
+                raise
+            if (
+                session.pending_world_event_emit is not None
+                and db is not None
+                and session.browser_session_id
+                and session.verified_for_session
+            ):
+                ev_thread, ev_headline = session.pending_world_event_emit
+                session.pending_world_event_emit = None
+                with suppress(Exception):
+                    await db.insert_one(
+                        "browser_events",
+                        {
+                            "session_id": session.browser_session_id,
+                            "type": "world_event",
+                            "payload": WorldEventPayload(
+                                call_id=session.call_sid,
+                                thread=ev_thread,
+                                headline=ev_headline,
+                            ).model_dump(mode="json"),
+                        },
+                    )
+            else:
+                session.pending_world_event_emit = None
+            rem = chunker.flush_remainder()
+            if rem:
+                await sender.send_chunk(rem)
+            spoken_text = await sender.finish()
+            if not spoken_text and not filler_sent:
+                raise RuntimeError("Empty response from Gemini")
 
-    filler_task = asyncio.create_task(_filler_watcher())
-    try:
-        effective_input = prompt_text
-        if session.wrap_up_sent and not session.notes_via_instruction:
-            # Chats without a system-instruction hook (test doubles) still get the note inline.
-            effective_input = f"{prompt_text}\n\n[Internal note: {WRAP_UP_NOTE}]"
-        await asyncio.wait_for(
-            _stream_gemini_message(session, effective_input, sender, chunker, db),
-            timeout=turn_timeout * time_scale,
-        )
-        if (
-            session.pending_world_event_emit is not None
-            and db is not None
-            and session.browser_session_id
-            and session.verified_for_session
-        ):
-            ev_thread, ev_headline = session.pending_world_event_emit
-            session.pending_world_event_emit = None
-            with suppress(Exception):
-                await db.insert_one(
-                    "browser_events",
-                    {
-                        "session_id": session.browser_session_id,
-                        "type": "world_event",
-                        "payload": WorldEventPayload(
-                            call_id=session.call_sid,
-                            thread=ev_thread,
-                            headline=ev_headline,
-                        ).model_dump(mode="json"),
-                    },
+            session.consecutive_failures = 0
+            session.turns_count += 1
+            if session.turns_count == 1:
+                logger.info(
+                    "First turn latency (call_sid=%s, %s)",
+                    session.call_sid,
+                    ", ".join(f"{k}={v}" for k, v in session.latency_report().items()),
                 )
-        else:
-            session.pending_world_event_emit = None
-        rem = chunker.flush_remainder()
-        if rem:
-            await sender.send_chunk(rem)
-        spoken_text = await sender.finish()
-        if not spoken_text and not filler_sent:
-            raise RuntimeError("Empty response from Gemini")
-
-        session.consecutive_failures = 0
-        session.turns_count += 1
-        if session.turns_count == 1:
+            session.append_history("assistant", spoken_text)
+            session.append_transcript("marie", spoken_text)
             logger.info(
-                "First turn latency (call_sid=%s, %s)",
+                "Marie spoke turn (call_sid=%s, turn=%s, chars=%s)",
                 session.call_sid,
-                ", ".join(f"{k}={v}" for k, v in session.latency_report().items()),
+                session.turns_count,
+                len(spoken_text),
             )
-        session.append_history("assistant", spoken_text)
-        session.append_transcript("marie", spoken_text)
-        logger.info(
-            "Marie spoke turn (call_sid=%s, turn=%s, chars=%s)",
-            session.call_sid,
-            session.turns_count,
-            len(spoken_text),
-        )
 
-        if session.hangup_after_speech:
-            await _end_call_cleanly(
+            had_tool_call = bool(turn_state.get("had_tool_call"))
+            if session.hangup_after_speech:
+                await _end_call_cleanly(
+                    session,
+                    settings,
+                    spoken_text=spoken_text,
+                    rest_ender=rest_ender,
+                    speech_wait_scale=time_scale,
+                )
+                await _finalize_session(session, db, settings, semaphore)
+                set_span_attribute(turn_span, "marie.turn.has_text", bool(spoken_text.strip()))
+                set_span_attribute(turn_span, "marie.turn.has_tool_call", had_tool_call)
+                set_span_attribute(turn_span, "marie.turn.outcome", turn_outcome)
+                set_span_status(turn_span, ok=True)
+                return
+
+            _schedule_silence_timer(
                 session,
+                db,
                 settings,
-                spoken_text=spoken_text,
-                rest_ender=rest_ender,
-                speech_wait_scale=time_scale,
+                semaphore,
+                rest_ender,
+                last_spoken_text=spoken_text,
+                time_scale=time_scale,
             )
-            await _finalize_session(session, db, settings, semaphore)
-            return
+            set_span_attribute(turn_span, "marie.turn.has_text", bool(spoken_text.strip()))
+            set_span_attribute(turn_span, "marie.turn.has_tool_call", had_tool_call)
+            set_span_attribute(turn_span, "marie.turn.outcome", turn_outcome)
+            set_span_status(turn_span, ok=True)
+        except asyncio.CancelledError:
+            turn_outcome = "interrupted"
+            set_span_attribute(turn_span, "marie.turn.has_tool_call", bool(turn_state.get("had_tool_call")))
+            set_span_attribute(turn_span, "marie.turn.outcome", turn_outcome)
+            set_span_status(turn_span, ok=True)
+            raise
+        except Exception as exc:
+            if isinstance(exc, asyncio.TimeoutError):
+                turn_outcome = "timeout"
+            else:
+                turn_outcome = "failed"
+            set_span_attribute(turn_span, "marie.turn.has_tool_call", bool(turn_state.get("had_tool_call")))
+            set_span_attribute(turn_span, "marie.turn.outcome", turn_outcome)
+            set_span_status(turn_span, ok=False)
+            logger.warning(
+                "Gemini turn generation failed (call_sid=%s): %s",
+                session.call_sid,
+                exc,
+            )
+            session.consecutive_failures += 1
+            session.gemini_failures += 1
 
-        _schedule_silence_timer(
-            session,
-            db,
-            settings,
-            semaphore,
-            rest_ender,
-            last_spoken_text=spoken_text,
-            time_scale=time_scale,
-        )
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        logger.warning(
-            "Gemini turn generation failed (call_sid=%s): %s",
-            session.call_sid,
-            exc,
-        )
-        session.consecutive_failures += 1
-        session.gemini_failures += 1
+            if session.consecutive_failures >= 3:
+                await sender.send_immediate_standalone(CONSECUTIVE_FAILURE_GOODBYE, is_last=True)
+                session.hangup_after_speech = True
+                await _end_call_cleanly(
+                    session,
+                    settings,
+                    spoken_text=CONSECUTIVE_FAILURE_GOODBYE,
+                    rest_ender=rest_ender,
+                    speech_wait_scale=time_scale,
+                )
+                await _finalize_session(session, db, settings, semaphore)
+                return
 
-        if session.consecutive_failures >= 3:
-            await sender.send_immediate_standalone(CONSECUTIVE_FAILURE_GOODBYE, is_last=True)
-            session.hangup_after_speech = True
-            await _end_call_cleanly(
+            fallback_line = FALLBACK_LINES[(session.consecutive_failures - 1) % len(FALLBACK_LINES)]
+            await sender.send_immediate_standalone(fallback_line, is_last=True)
+            _schedule_silence_timer(
                 session,
+                db,
                 settings,
-                spoken_text=CONSECUTIVE_FAILURE_GOODBYE,
-                rest_ender=rest_ender,
-                speech_wait_scale=time_scale,
+                semaphore,
+                rest_ender,
+                last_spoken_text=fallback_line,
+                time_scale=time_scale,
             )
-            await _finalize_session(session, db, settings, semaphore)
-            return
-
-        fallback_line = FALLBACK_LINES[(session.consecutive_failures - 1) % len(FALLBACK_LINES)]
-        await sender.send_immediate_standalone(fallback_line, is_last=True)
-        _schedule_silence_timer(
-            session,
-            db,
-            settings,
-            semaphore,
-            rest_ender,
-            last_spoken_text=fallback_line,
-            time_scale=time_scale,
-        )
-    finally:
-        filler_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await filler_task
+        finally:
+            filler_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await filler_task
 
 
 async def handle_conversation_socket(

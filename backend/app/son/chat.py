@@ -18,12 +18,23 @@ extras that `stream.py` reaches for with `getattr`.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
-from typing import Any, AsyncIterator, Awaitable, Callable, Sequence
+from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
 from google import genai
 from google.genai import types
+
+from app.observability import (
+    GEN_AI_PROVIDER_NAME,
+    GEN_AI_REQUEST_MODEL,
+    OP_GENERATE_CONTENT,
+    extract_gemini_usage,
+    set_span_attribute,
+    set_span_status,
+    start_span,
+)
 
 logger = logging.getLogger("app.son.chat")
 
@@ -150,11 +161,20 @@ class ManagedGeminiChat:
         system_prompt: str,
         *,
         max_contents: int = MAX_CHAT_CONTENTS,
+        request_kind_provider: Callable[[], str | None] | None = None,
+        span_attributes_provider: Callable[[], Mapping[str, Any] | None] | None = None,
+        model: str | None = None,
     ) -> None:
         self._stream_fn = stream_fn
         self.system_prompt = system_prompt
         # Optional hook: extra instructions rebuilt for every request (wrap-up, events, mood).
         self.turn_notes_provider: Callable[[], str] | None = None
+        self.request_kind_provider = request_kind_provider
+        self.span_attributes_provider = span_attributes_provider
+        # Optional hook: distinguishes timeout-caused cancellation from normal interruption.
+        # Values: "interrupted" (default) | "timeout".
+        self.cancel_reason_provider: Callable[[], str | None] | None = None
+        self.model = model
         self._max_contents = max_contents
         self._committed: list[types.Content] = []
         self._inflight: list[types.Content] = []
@@ -189,21 +209,87 @@ class ManagedGeminiChat:
 
     async def _run(self) -> AsyncIterator[Any]:
         contents = _merge_adjacent_user_text(self._committed + self._inflight)
-        raw = self._stream_fn(contents, self._instruction())
-        stream = await raw if inspect.isawaitable(raw) else raw
+        span_attrs: dict[str, Any] = {
+            "gen_ai.operation.name": "chat",
+            "marie.span.kind": "model",
+            GEN_AI_PROVIDER_NAME: "gcp.gemini",
+        }
+        if self.model:
+            span_attrs[GEN_AI_REQUEST_MODEL] = self.model
+        request_kind = self.request_kind_provider() if self.request_kind_provider else None
+        if request_kind:
+            span_attrs["marie.gemini.request_kind"] = request_kind
+        extra = self.span_attributes_provider() if self.span_attributes_provider else None
+        if extra:
+            for key, value in extra.items():
+                if value is not None:
+                    span_attrs[key] = value
 
-        collected: list[types.Part] = []
-        async for chunk in stream:
-            collected.extend(_chunk_parts(chunk))
-            yield chunk
+        with start_span("gen_ai.generate_content", op=OP_GENERATE_CONTENT, attributes=span_attrs) as span:
+            latest_usage = None
+            span_ok = False
+            try:
+                raw = self._stream_fn(contents, self._instruction())
+                stream = await raw if inspect.isawaitable(raw) else raw
 
-        # Reached only when the stream finished: a cancelled or failed turn records nothing here.
-        parts = _merge_text_parts(collected)
-        if not parts:
-            return
-        self._inflight.append(types.Content(role="model", parts=parts))
-        if not any(part.function_call is not None for part in parts):
-            self._commit_inflight()
+                collected: list[types.Part] = []
+                async for chunk in stream:
+                    usage = extract_gemini_usage(chunk)
+                    if usage is not None:
+                        latest_usage = usage
+                    collected.extend(_chunk_parts(chunk))
+                    yield chunk
+
+                # Reached only when the stream finished: a cancelled or failed turn records nothing here.
+                parts = _merge_text_parts(collected)
+                if not parts:
+                    span_ok = True
+                    return
+                self._inflight.append(types.Content(role="model", parts=parts))
+                if not any(part.function_call is not None for part in parts):
+                    self._commit_inflight()
+                span_ok = True
+            except asyncio.CancelledError:
+                # Cancellation can mean normal caller interruption or timeout
+                # (asyncio.wait_for cancels the inner task). Never swallow it.
+                # Sentry SDK 3.1.0 SpanStatus only exposes OK/ERROR, so use an
+                # explicit attribute for distinction and keep span status non-error
+                # only for non-timeout interruption.
+                reason = None
+                if self.cancel_reason_provider is not None:
+                    try:
+                        reason = self.cancel_reason_provider()
+                    except Exception:
+                        reason = None
+                if reason == "timeout":
+                    set_span_attribute(span, "marie.turn.outcome", "timeout")
+                    span_ok = False
+                else:
+                    span_ok = True
+                raise
+            except Exception:
+                reason = None
+                if self.cancel_reason_provider is not None:
+                    try:
+                        reason = self.cancel_reason_provider()
+                    except Exception:
+                        reason = None
+                if reason == "timeout":
+                    # Cleanup exception during timeout-initiated cancellation.
+                    set_span_attribute(span, "marie.turn.outcome", "timeout")
+                    span_ok = False
+                elif reason == "interrupted":
+                    # Cleanup exception during external interruption/cancellation;
+                    # preserve non-failure interruption semantics.
+                    span_ok = True
+                else:
+                    span_ok = False
+                raise
+            finally:
+                set_span_status(span, ok=span_ok)
+                if latest_usage is not None:
+                    for key, value in latest_usage.as_attributes().items():
+                        set_span_attribute(span, key, value)
 
     def _instruction(self) -> str:
         notes = (self.turn_notes_provider() if self.turn_notes_provider else "") or ""
@@ -335,4 +421,4 @@ def build_managed_chat(
             model=model, contents=contents, config=config
         )
 
-    return ManagedGeminiChat(_stream, system_prompt)
+    return ManagedGeminiChat(_stream, system_prompt, model=model)

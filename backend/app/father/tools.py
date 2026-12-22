@@ -21,10 +21,23 @@ from app.contracts import (
 from app.db import Database
 from app.father import consequences, memory
 from app.father.world import ADVICE_STANCES, THREADS
+from app.observability import (
+    OP_PERSISTENCE_OUTCOME,
+    PERSISTENCE_FINALIZE_TIMEOUT_MARKER,
+    PERSISTENCE_STATUS_CANCELLED,
+    PERSISTENCE_STATUS_FAILED,
+    PERSISTENCE_STATUS_SUCCEEDED,
+    PERSISTENCE_STATUS_TIMEOUT,
+    set_span_attribute,
+    set_span_status,
+    start_span,
+)
 
 logger = logging.getLogger("app.father.tools")
 
 MAX_NOTES_PER_CALL = 8
+PERSISTENCE_CANCEL_REASON_TIMEOUT = "timeout"
+PERSISTENCE_CANCEL_REASON_CANCELLED = "cancelled"
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _DIGIT_RUN_RE = re.compile(r"(?:\d[\s\-().]*){7,}")
@@ -271,6 +284,8 @@ class ToolExecutionContext:
     hangup_after_speech: bool = False
     end_reason: str | None = None
     pending_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    persistence_cancel_reasons: dict[int, str] = field(default_factory=dict)
+    persistence_stragglers: set[int] = field(default_factory=set)
     rapport: int = 0
     world_stage: str = ""
     consequence_delay_seconds: int = 180
@@ -278,37 +293,115 @@ class ToolExecutionContext:
     logged_advice_keys: set[tuple[str, str]] = field(default_factory=set)
 
 
+def _is_timeout_cancellation(exc: BaseException | None) -> bool:
+    return isinstance(exc, asyncio.CancelledError) and (
+        PERSISTENCE_FINALIZE_TIMEOUT_MARKER in getattr(exc, "args", ())
+    )
+
+
+def _persistence_outcome_for_current_task(
+    ctx: ToolExecutionContext,
+    exc: BaseException | None = None,
+) -> str | None:
+    current_task = asyncio.current_task()
+    task_id = id(current_task) if current_task is not None else None
+    if task_id is not None:
+        reason = ctx.persistence_cancel_reasons.get(task_id)
+        if reason == PERSISTENCE_CANCEL_REASON_TIMEOUT:
+            return PERSISTENCE_STATUS_TIMEOUT
+        if reason == PERSISTENCE_CANCEL_REASON_CANCELLED:
+            return PERSISTENCE_STATUS_CANCELLED
+        if task_id in ctx.persistence_stragglers:
+            return PERSISTENCE_STATUS_CANCELLED
+        try:
+            cancelling = current_task.cancelling()
+        except Exception:
+            cancelling = 0
+        if cancelling > 0:
+            if _is_timeout_cancellation(exc):
+                return PERSISTENCE_STATUS_TIMEOUT
+            return PERSISTENCE_STATUS_CANCELLED
+    if _is_timeout_cancellation(exc):
+        return PERSISTENCE_STATUS_TIMEOUT
+    if isinstance(exc, asyncio.CancelledError):
+        return PERSISTENCE_STATUS_CANCELLED
+    return None
+
+
+def _record_persistence_outcome(span: Any, status: str, *, ok: bool) -> None:
+    set_span_attribute(span, "marie.persistence.status", status)
+    set_span_status(span, ok=ok, description=status)
+
+
+def _record_cancel_outcome_and_raise(span: Any, status: str, exc: BaseException | None) -> None:
+    _record_persistence_outcome(
+        span,
+        status,
+        ok=status == PERSISTENCE_STATUS_CANCELLED,
+    )
+    if isinstance(exc, asyncio.CancelledError):
+        raise
+    if status == PERSISTENCE_STATUS_TIMEOUT:
+        raise asyncio.CancelledError(PERSISTENCE_FINALIZE_TIMEOUT_MARKER)
+    raise asyncio.CancelledError()
+
+
 async def _persist_note_bg(
     parsed: SaveFrenchNoteArgs,
     ctx: ToolExecutionContext,
     db: Database,
+    *,
+    parent_span: Any = None,
 ) -> None:
-    try:
-        note_row = await memory.save_french_note(
-            db,
-            ctx.call_sid,
-            parsed.mistake,
-            parsed.correction,
-            parsed.explanation,
-        )
-        if ctx.browser_session_id:
-            event_payload = FrenchNotePayload(
-                id=str(note_row["id"]),
-                mistake=str(note_row["mistake"]),
-                correction=str(note_row["correction"]),
-                explanation=str(note_row["explanation"]),
-                created_at=note_row["created_at"],
+    with start_span(
+        "marie.persistence.outcome",
+        op=OP_PERSISTENCE_OUTCOME,
+        parent_span=parent_span,
+        attributes={
+            "marie.span.kind": "persistence",
+            "marie.persistence.kind": "french_note",
+            "gen_ai.tool.name": "save_french_note",
+            "gen_ai.tool.type": "function",
+            "marie.persistence.attempt": 1,
+        },
+    ) as persistence_span:
+        try:
+            note_row = await memory.save_french_note(
+                db,
+                ctx.call_sid,
+                parsed.mistake,
+                parsed.correction,
+                parsed.explanation,
             )
-            await db.insert_one(
-                "browser_events",
-                {
-                    "session_id": ctx.browser_session_id,
-                    "type": "french_note",
-                    "payload": event_payload.model_dump(mode="json"),
-                },
-            )
-    except Exception as exc:
-        logger.warning("Background save_french_note persistence failed: %s", exc)
+            if ctx.browser_session_id:
+                event_payload = FrenchNotePayload(
+                    id=str(note_row["id"]),
+                    mistake=str(note_row["mistake"]),
+                    correction=str(note_row["correction"]),
+                    explanation=str(note_row["explanation"]),
+                    created_at=note_row["created_at"],
+                )
+                await db.insert_one(
+                    "browser_events",
+                    {
+                        "session_id": ctx.browser_session_id,
+                        "type": "french_note",
+                        "payload": event_payload.model_dump(mode="json"),
+                    },
+                )
+            cancel_status = _persistence_outcome_for_current_task(ctx)
+            if cancel_status is not None:
+                _record_cancel_outcome_and_raise(persistence_span, cancel_status, None)
+            _record_persistence_outcome(persistence_span, PERSISTENCE_STATUS_SUCCEEDED, ok=True)
+        except asyncio.CancelledError as exc:
+            cancel_status = _persistence_outcome_for_current_task(ctx, exc) or PERSISTENCE_STATUS_CANCELLED
+            _record_cancel_outcome_and_raise(persistence_span, cancel_status, exc)
+        except Exception as exc:
+            cancel_status = _persistence_outcome_for_current_task(ctx, exc)
+            if cancel_status is not None:
+                _record_cancel_outcome_and_raise(persistence_span, cancel_status, exc)
+            _record_persistence_outcome(persistence_span, PERSISTENCE_STATUS_FAILED, ok=False)
+            logger.warning("Background save_french_note persistence failed: %s", exc)
 
 
 async def _emit_memory_note(
@@ -340,21 +433,46 @@ async def _persist_fact_bg(
     phone_number: str,
     ctx: ToolExecutionContext,
     db: Database,
+    *,
+    parent_span: Any = None,
 ) -> None:
-    try:
-        await memory.update_caller_fact(
-            db,
-            phone_number,
-            name=parsed.name,
-            city=parsed.city,
-            new_fact=parsed.new_fact,
-            french_level=parsed.french_level,
-        )
-        note_text = _format_fact_note(parsed)
-        if note_text:
-            await _emit_memory_note(db, ctx, note_text, kind="fact")
-    except Exception as exc:
-        logger.warning("Background update_caller_fact persistence failed: %s", exc)
+    with start_span(
+        "marie.persistence.outcome",
+        op=OP_PERSISTENCE_OUTCOME,
+        parent_span=parent_span,
+        attributes={
+            "marie.span.kind": "persistence",
+            "marie.persistence.kind": "caller_fact",
+            "gen_ai.tool.name": "update_caller_fact",
+            "gen_ai.tool.type": "function",
+            "marie.persistence.attempt": 1,
+        },
+    ) as persistence_span:
+        try:
+            await memory.update_caller_fact(
+                db,
+                phone_number,
+                name=parsed.name,
+                city=parsed.city,
+                new_fact=parsed.new_fact,
+                french_level=parsed.french_level,
+            )
+            note_text = _format_fact_note(parsed)
+            if note_text:
+                await _emit_memory_note(db, ctx, note_text, kind="fact")
+            cancel_status = _persistence_outcome_for_current_task(ctx)
+            if cancel_status is not None:
+                _record_cancel_outcome_and_raise(persistence_span, cancel_status, None)
+            _record_persistence_outcome(persistence_span, PERSISTENCE_STATUS_SUCCEEDED, ok=True)
+        except asyncio.CancelledError as exc:
+            cancel_status = _persistence_outcome_for_current_task(ctx, exc) or PERSISTENCE_STATUS_CANCELLED
+            _record_cancel_outcome_and_raise(persistence_span, cancel_status, exc)
+        except Exception as exc:
+            cancel_status = _persistence_outcome_for_current_task(ctx, exc)
+            if cancel_status is not None:
+                _record_cancel_outcome_and_raise(persistence_span, cancel_status, exc)
+            _record_persistence_outcome(persistence_span, PERSISTENCE_STATUS_FAILED, ok=False)
+            logger.warning("Background update_caller_fact persistence failed: %s", exc)
 
 
 async def _persist_advice_bg(
@@ -362,25 +480,56 @@ async def _persist_advice_bg(
     ctx: ToolExecutionContext,
     db: Database,
     now_val: datetime | None,
+    *,
+    parent_span: Any = None,
 ) -> None:
-    try:
-        assert ctx.phone_number is not None
-        await consequences.record_caller_advice(
-            db,
-            call_sid=ctx.call_sid,
-            phone_number=ctx.phone_number,
-            thread=parsed.thread,
-            action=parsed.action,
-            stance=parsed.stance,
-            quote=parsed.quote,
-            rapport_at_time=ctx.rapport,
-            stage=ctx.world_stage,
-            delay_seconds=ctx.consequence_delay_seconds,
-            now=now_val,
-        )
-        await _emit_memory_note(db, ctx, parsed.quote, kind="advice")
-    except Exception as exc:
-        logger.warning("Background log_advice persistence failed: %s", exc)
+    with start_span(
+        "marie.persistence.outcome",
+        op=OP_PERSISTENCE_OUTCOME,
+        parent_span=parent_span,
+        attributes={
+            "marie.span.kind": "persistence",
+            "marie.persistence.kind": "advice",
+            "gen_ai.tool.name": "log_advice",
+            "gen_ai.tool.type": "function",
+            "marie.persistence.attempt": 1,
+        },
+    ) as persistence_span:
+        try:
+            assert ctx.phone_number is not None
+            row = await consequences.record_caller_advice(
+                db,
+                call_sid=ctx.call_sid,
+                phone_number=ctx.phone_number,
+                thread=parsed.thread,
+                action=parsed.action,
+                stance=parsed.stance,
+                quote=parsed.quote,
+                rapport_at_time=ctx.rapport,
+                stage=ctx.world_stage,
+                delay_seconds=ctx.consequence_delay_seconds,
+                now=now_val,
+            )
+            cancel_status = _persistence_outcome_for_current_task(ctx)
+            if cancel_status is not None:
+                _record_cancel_outcome_and_raise(persistence_span, cancel_status, None)
+            if row is None:
+                _record_persistence_outcome(persistence_span, PERSISTENCE_STATUS_FAILED, ok=False)
+                return
+            await _emit_memory_note(db, ctx, parsed.quote, kind="advice")
+            cancel_status = _persistence_outcome_for_current_task(ctx)
+            if cancel_status is not None:
+                _record_cancel_outcome_and_raise(persistence_span, cancel_status, None)
+            _record_persistence_outcome(persistence_span, PERSISTENCE_STATUS_SUCCEEDED, ok=True)
+        except asyncio.CancelledError as exc:
+            cancel_status = _persistence_outcome_for_current_task(ctx, exc) or PERSISTENCE_STATUS_CANCELLED
+            _record_cancel_outcome_and_raise(persistence_span, cancel_status, exc)
+        except Exception as exc:
+            cancel_status = _persistence_outcome_for_current_task(ctx, exc)
+            if cancel_status is not None:
+                _record_cancel_outcome_and_raise(persistence_span, cancel_status, exc)
+            _record_persistence_outcome(persistence_span, PERSISTENCE_STATUS_FAILED, ok=False)
+            logger.warning("Background log_advice persistence failed: %s", exc)
 
 
 def _format_fact_note(parsed: UpdateCallerFactArgs) -> str:
@@ -396,10 +545,21 @@ def _format_fact_note(parsed: UpdateCallerFactArgs) -> str:
     return " · ".join(parts)
 
 
+def _discard_bg_task(ctx: ToolExecutionContext, task: asyncio.Task[None]) -> None:
+    ctx.pending_tasks.discard(task)
+    if task.done() and not task.cancelled():
+        try:
+            task.exception()
+        except Exception:
+            pass
+    ctx.persistence_cancel_reasons.pop(id(task), None)
+    ctx.persistence_stragglers.discard(id(task))
+
+
 def _track_bg_task(ctx: ToolExecutionContext, coro: Any) -> None:
     task = asyncio.create_task(coro)
     ctx.pending_tasks.add(task)
-    task.add_done_callback(ctx.pending_tasks.discard)
+    task.add_done_callback(lambda done: _discard_bg_task(ctx, done))
 
 
 async def execute_tool_call(
@@ -409,6 +569,7 @@ async def execute_tool_call(
     db: Database | None,
     *,
     defer_persistence: bool = False,
+    persistence_parent_span: Any = None,
 ) -> ToolResult:
     """Validate and execute one of Marie's three tools; never raises to callers."""
     args_dict = raw_args if isinstance(raw_args, dict) else {}
@@ -427,7 +588,7 @@ async def execute_tool_call(
 
             if db is not None and ctx.phone_number is not None:
                 if defer_persistence:
-                    _track_bg_task(ctx, _persist_note_bg(parsed, ctx, db))
+                    _track_bg_task(ctx, _persist_note_bg(parsed, ctx, db, parent_span=persistence_parent_span))
                 else:
                     note_row = await memory.save_french_note(
                         db,
@@ -469,7 +630,10 @@ async def execute_tool_call(
 
             if db is not None and ctx.phone_number is not None:
                 if defer_persistence:
-                    _track_bg_task(ctx, _persist_fact_bg(parsed, ctx.phone_number, ctx, db))
+                    _track_bg_task(
+                        ctx,
+                        _persist_fact_bg(parsed, ctx.phone_number, ctx, db, parent_span=persistence_parent_span),
+                    )
                 else:
                     await memory.update_caller_fact(
                         db,
@@ -505,9 +669,9 @@ async def execute_tool_call(
             now_val = ctx.now_provider() if ctx.now_provider is not None else None
             if db is not None and ctx.phone_number is not None:
                 if defer_persistence:
-                    _track_bg_task(ctx, _persist_advice_bg(parsed, ctx, db, now_val))
+                    _track_bg_task(ctx, _persist_advice_bg(parsed, ctx, db, now_val, parent_span=persistence_parent_span))
                 else:
-                    await consequences.record_caller_advice(
+                    row = await consequences.record_caller_advice(
                         db,
                         call_sid=ctx.call_sid,
                         phone_number=ctx.phone_number,
@@ -520,7 +684,8 @@ async def execute_tool_call(
                         delay_seconds=ctx.consequence_delay_seconds,
                         now=now_val,
                     )
-                    await _emit_memory_note(db, ctx, parsed.quote, kind="advice")
+                    if row is not None:
+                        await _emit_memory_note(db, ctx, parsed.quote, kind="advice")
             ctx.logged_advice_keys.add(advice_key)
             return ToolResult(ok=True)
 

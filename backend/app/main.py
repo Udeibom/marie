@@ -21,6 +21,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config import Settings, get_settings
 from app.db import Database
+from app.observability import init_sentry
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
@@ -127,6 +128,13 @@ def create_app(
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
     configure_logging()
+    init_sentry(
+        dsn=resolved_settings.SENTRY_DSN,
+        environment=resolved_settings.SENTRY_ENVIRONMENT,
+        release=resolved_settings.SENTRY_RELEASE,
+        traces_sample_rate=resolved_settings.SENTRY_TRACES_SAMPLE_RATE,
+        app_env=resolved_settings.APP_ENV,
+    )
     logger = logging.getLogger("app.main")
     boot_id = uuid4().hex[:12]
     started_at = datetime.now(timezone.utc)
