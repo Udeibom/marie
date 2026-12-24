@@ -1772,3 +1772,416 @@ async def test_ordinary_cancel_cleanup_then_external_cancel_propagates_and_prese
     assert persist["attributes"]["marie.persistence.status"] == observability.PERSISTENCE_STATUS_CANCELLED
     assert persist["attributes"]["marie.persistence.status"] != observability.PERSISTENCE_STATUS_TIMEOUT
     assert persist["status"] == observability.SpanStatus.OK
+
+
+@pytest.mark.asyncio
+async def test_conversation_id_propagates_to_model_and_tool_spans_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rec = SpanRecorder()
+    monkeypatch.setattr(observability.sentry_sdk, "is_initialized", lambda: True)
+    monkeypatch.setattr(observability.sentry_sdk, "start_span", rec.start_span)
+
+    class _FakeDb:
+        async def insert_one(self, table: str, payload: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "id": "note-1",
+                "mistake": payload.get("mistake", ""),
+                "correction": payload.get("correction", ""),
+                "explanation": payload.get("explanation", ""),
+                "created_at": "2026-12-24T00:00:00+00:00",
+            }
+
+        async def select_one(self, table: str, filters: dict[str, Any] | None = None) -> dict[str, Any]:
+            return {"phone_number": "+33123456789"}
+
+    calls = {"n": 0}
+
+    async def stream_fn(contents, instruction):
+        calls["n"] += 1
+        n = calls["n"]
+
+        async def _gen():
+            if n == 1:
+                yield SimpleNamespace(
+                    text="",
+                    usage_metadata=SimpleNamespace(prompt_token_count=10, candidates_token_count=5, total_token_count=15),
+                    candidates=[],
+                    function_calls=[
+                        SimpleNamespace(
+                            name="save_french_note",
+                            args={
+                                "mistake": "SECRET-MISTAKE",
+                                "correction": "SECRET-CORRECTION",
+                                "explanation": "SECRET-EXPLANATION",
+                            },
+                            id="fc-conv-1",
+                        )
+                    ],
+                )
+            elif n == 2:
+                yield SimpleNamespace(
+                    text="Noté.",
+                    usage_metadata=SimpleNamespace(prompt_token_count=12, candidates_token_count=3, total_token_count=15),
+                    candidates=[],
+                    function_calls=None,
+                )
+            else:
+                yield SimpleNamespace(
+                    text="Très bien.",
+                    usage_metadata=SimpleNamespace(prompt_token_count=14, candidates_token_count=4, total_token_count=18),
+                    candidates=[],
+                    function_calls=None,
+                )
+
+        return _gen()
+
+    chat = chat_mod.ManagedGeminiChat(stream_fn, "system", model="gemini-3.5-flash-lite")
+    session = _session(chat)
+    settings = _settings()
+    expected_cid = observability.conversation_id_from_call_sid(
+        call_sid="CA123",
+        secret=settings.APP_SECRET_KEY,
+    )
+    sem = asyncio.Semaphore(1)
+    db = _FakeDb()
+
+    await _run_turn_generation(session, "secret-prompt-1", db, settings, sem, lambda s, c: None)
+    await _drain_bg_tasks(list(session.tool_ctx.pending_tasks))
+    assert chat.span_attributes_provider is None
+
+    session.history.append({"role": "user", "text": "secret-prompt-1"})
+    session.history.append({"role": "assistant", "text": "Noté."})
+    await _run_turn_generation(session, "secret-prompt-2", db, settings, sem, lambda s, c: None)
+    assert chat.span_attributes_provider is None
+
+    model_spans = [s for s in rec.spans if s["name"] == "gen_ai.generate_content"]
+    assert [s["attributes"].get("marie.gemini.request_kind") for s in model_spans] == [
+        "initial",
+        "tool_result",
+        "continuation",
+    ]
+    tool_spans = [s for s in rec.spans if s["name"] == "gen_ai.execute_tool"]
+    agent_spans = [s for s in rec.spans if s["name"] == "invoke_agent marie"]
+    persist_spans = [s for s in rec.spans if s["name"] == "marie.persistence.outcome"]
+
+    assert len(agent_spans) == 2
+    assert len(tool_spans) == 1
+    assert len(persist_spans) == 1
+
+    for span in agent_spans + model_spans + tool_spans:
+        assert span["attributes"].get(observability.GEN_AI_CONVERSATION_ID) == expected_cid
+
+    # Persistence spans remain unchanged in Stage 3G.5.
+    assert observability.GEN_AI_CONVERSATION_ID not in persist_spans[0]["attributes"]
+
+    rendered = json.dumps(rec.spans)
+    for sensitive in (
+        "CA123",
+        "+33123456789",
+        "test-secret",
+        "secret-prompt-1",
+        "secret-prompt-2",
+        "SECRET-MISTAKE",
+        "SECRET-CORRECTION",
+        "SECRET-EXPLANATION",
+        "fc-conv-1",
+        "Noté.",
+        "Très bien.",
+    ):
+        assert sensitive not in rendered
+
+
+@pytest.mark.asyncio
+async def test_concurrent_calls_propagate_distinct_conversation_ids_without_leakage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextvars
+
+    current_call: contextvars.ContextVar[str] = contextvars.ContextVar("current_call", default="")
+    tagged_spans: list[tuple[str, dict[str, Any]]] = []
+    rec = SpanRecorder()
+
+    @contextmanager
+    def tagging_start_span(*, name: str, attributes: Any = None, parent_span: Any = None):
+        owner = current_call.get()
+        with rec.start_span(name=name, attributes=attributes, parent_span=parent_span) as span:
+            tagged_spans.append((owner, rec.spans[-1]))
+            yield span
+
+    monkeypatch.setattr(observability.sentry_sdk, "is_initialized", lambda: True)
+    monkeypatch.setattr(observability.sentry_sdk, "start_span", tagging_start_span)
+
+    async def fake_execute_tool_call(
+        name, args, ctx, db, *, defer_persistence=False, persistence_parent_span=None
+    ):
+        return SimpleNamespace(model_dump=lambda: {"ok": True}, ok=True)
+
+    monkeypatch.setattr(stream_mod, "execute_tool_call", fake_execute_tool_call)
+
+    settings = _settings()
+    both_entered = asyncio.Event()
+    entered_count = {"n": 0}
+
+    def make_chat(label: str) -> chat_mod.ManagedGeminiChat:
+        turn = {"n": 0}
+
+        async def stream_fn(contents, instruction):
+            turn["n"] += 1
+            n = turn["n"]
+            if n == 1:
+                entered_count["n"] += 1
+                if entered_count["n"] == 2:
+                    both_entered.set()
+                await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+
+            async def _gen():
+                if n == 1:
+                    yield SimpleNamespace(
+                        text="",
+                        usage_metadata=SimpleNamespace(prompt_token_count=5, candidates_token_count=2, total_token_count=7),
+                        candidates=[],
+                        function_calls=[
+                            SimpleNamespace(
+                                name="save_french_note",
+                                args={"mistake": f"SECRET-{label}"},
+                                id=f"fc-{label}",
+                            )
+                        ],
+                    )
+                else:
+                    yield SimpleNamespace(
+                        text=f"Reply {label}.",
+                        usage_metadata=SimpleNamespace(prompt_token_count=6, candidates_token_count=2, total_token_count=8),
+                        candidates=[],
+                        function_calls=None,
+                    )
+
+            return _gen()
+
+        return chat_mod.ManagedGeminiChat(stream_fn, "system", model="gemini-3.5-flash-lite")
+
+    session_a = CallSession(call_sid="CA-CONCURRENT-A", phone="+33100000001", direction="inbound")
+    session_a.websocket = FakeWebSocket()  # type: ignore[assignment]
+    session_a.gemini_chat = make_chat("A")
+
+    session_b = CallSession(call_sid="CA-CONCURRENT-B", phone="+33100000002", direction="inbound")
+    session_b.websocket = FakeWebSocket()  # type: ignore[assignment]
+    session_b.gemini_chat = make_chat("B")
+
+    async def run_one(label: str, session: CallSession) -> None:
+        token = current_call.set(label)
+        try:
+            await _run_turn_generation(
+                session, f"prompt-{label}", None, settings, asyncio.Semaphore(1), lambda s, c: None
+            )
+        finally:
+            current_call.reset(token)
+
+    await asyncio.gather(run_one("A", session_a), run_one("B", session_b))
+
+    cid_a = observability.conversation_id_from_call_sid(
+        call_sid="CA-CONCURRENT-A", secret=settings.APP_SECRET_KEY
+    )
+    cid_b = observability.conversation_id_from_call_sid(
+        call_sid="CA-CONCURRENT-B", secret=settings.APP_SECRET_KEY
+    )
+    assert cid_a != cid_b
+
+    spans_a = [s for owner, s in tagged_spans if owner == "A"]
+    spans_b = [s for owner, s in tagged_spans if owner == "B"]
+    assert [s["name"] for s in spans_a] == [
+        "invoke_agent marie",
+        "gen_ai.generate_content",
+        "gen_ai.execute_tool",
+        "gen_ai.generate_content",
+    ]
+    assert [s["name"] for s in spans_b] == [
+        "invoke_agent marie",
+        "gen_ai.generate_content",
+        "gen_ai.execute_tool",
+        "gen_ai.generate_content",
+    ]
+    for span in spans_a:
+        assert span["attributes"].get(observability.GEN_AI_CONVERSATION_ID) == cid_a
+        assert span["attributes"].get(observability.GEN_AI_CONVERSATION_ID) != cid_b
+    for span in spans_b:
+        assert span["attributes"].get(observability.GEN_AI_CONVERSATION_ID) == cid_b
+        assert span["attributes"].get(observability.GEN_AI_CONVERSATION_ID) != cid_a
+
+    assert session_a.gemini_chat.span_attributes_provider is None
+    assert session_b.gemini_chat.span_attributes_provider is None
+
+    rendered = json.dumps(rec.spans)
+    for sensitive in (
+        "CA-CONCURRENT-A",
+        "CA-CONCURRENT-B",
+        "+33100000001",
+        "+33100000002",
+        "SECRET-A",
+        "SECRET-B",
+        "fc-A",
+        "fc-B",
+        "prompt-A",
+        "prompt-B",
+        "test-secret",
+    ):
+        assert sensitive not in rendered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("secret_value", ["", "   "])
+async def test_missing_secret_safely_omits_conversation_id_and_does_not_leak_prior_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    secret_value: str,
+) -> None:
+    rec = SpanRecorder()
+    monkeypatch.setattr(observability.sentry_sdk, "is_initialized", lambda: True)
+    monkeypatch.setattr(observability.sentry_sdk, "start_span", rec.start_span)
+
+    async def fake_execute_tool_call(
+        name, args, ctx, db, *, defer_persistence=False, persistence_parent_span=None
+    ):
+        return SimpleNamespace(model_dump=lambda: {"ok": True}, ok=True)
+
+    monkeypatch.setattr(stream_mod, "execute_tool_call", fake_execute_tool_call)
+
+    turn = {"n": 0}
+
+    async def stream_fn(contents, instruction):
+        turn["n"] += 1
+        n = turn["n"]
+
+        async def _gen():
+            if n == 1:
+                yield SimpleNamespace(
+                    text="Salut.",
+                    usage_metadata=SimpleNamespace(prompt_token_count=4, candidates_token_count=2, total_token_count=6),
+                    candidates=[],
+                    function_calls=None,
+                )
+            elif n == 2:
+                yield SimpleNamespace(
+                    text="",
+                    usage_metadata=SimpleNamespace(prompt_token_count=5, candidates_token_count=2, total_token_count=7),
+                    candidates=[],
+                    function_calls=[SimpleNamespace(name="save_french_note", args={"mistake": "x"}, id="fc-nosec")],
+                )
+            else:
+                yield SimpleNamespace(
+                    text="OK.",
+                    usage_metadata=SimpleNamespace(prompt_token_count=6, candidates_token_count=1, total_token_count=7),
+                    candidates=[],
+                    function_calls=None,
+                )
+
+        return _gen()
+
+    chat = chat_mod.ManagedGeminiChat(stream_fn, "system", model="gemini-3.5-flash-lite")
+    session = _session(chat)
+    valid_settings = _settings()
+    missing_secret_settings = Settings(
+        APP_ENV="development",
+        APP_SECRET_KEY=secret_value,
+        PUBLIC_BASE_URL="http://localhost:8000",
+        GEMINI_API_KEY="x",
+        TWILIO_ACCOUNT_SID="AC123",
+        TWILIO_AUTH_TOKEN="token",
+        TWILIO_PHONE_NUMBER="+15551234567",
+    )
+
+    # Turn 1 with valid secret, then provider must be restored to None.
+    await _run_turn_generation(session, "first", None, valid_settings, asyncio.Semaphore(1), lambda s, c: None)
+    assert chat.span_attributes_provider is None
+    turn1_count = len(rec.spans)
+    prior_cid = observability.conversation_id_from_call_sid(
+        call_sid="CA123", secret=valid_settings.APP_SECRET_KEY
+    )
+    assert all(
+        s["attributes"].get(observability.GEN_AI_CONVERSATION_ID) == prior_cid
+        for s in rec.spans[:turn1_count]
+    )
+
+    # Turn 2 without secret must omit conversation ID on agent, model, and tool spans.
+    session.history.append({"role": "user", "text": "first"})
+    session.history.append({"role": "assistant", "text": "Salut."})
+    await _run_turn_generation(
+        session, "second", None, missing_secret_settings, asyncio.Semaphore(1), lambda s, c: None
+    )
+    assert chat.span_attributes_provider is None
+
+    turn2_spans = rec.spans[turn1_count:]
+    assert [s["name"] for s in turn2_spans] == [
+        "invoke_agent marie",
+        "gen_ai.generate_content",
+        "gen_ai.execute_tool",
+        "gen_ai.generate_content",
+    ]
+    for span in turn2_spans:
+        assert observability.GEN_AI_CONVERSATION_ID not in span["attributes"]
+    assert "CA123" not in json.dumps(turn2_spans)
+    assert "fc-nosec" not in json.dumps(turn2_spans)
+
+
+@pytest.mark.asyncio
+async def test_hmac_failure_omits_conversation_id_without_raw_call_sid_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rec = SpanRecorder()
+    monkeypatch.setattr(observability.sentry_sdk, "is_initialized", lambda: True)
+    monkeypatch.setattr(observability.sentry_sdk, "start_span", rec.start_span)
+
+    def boom(*, call_sid: str, secret: str) -> str:
+        raise RuntimeError("hmac-boom")
+
+    monkeypatch.setattr(stream_mod, "conversation_id_from_call_sid", boom)
+
+    async def fake_execute_tool_call(
+        name, args, ctx, db, *, defer_persistence=False, persistence_parent_span=None
+    ):
+        return SimpleNamespace(model_dump=lambda: {"ok": True}, ok=True)
+
+    monkeypatch.setattr(stream_mod, "execute_tool_call", fake_execute_tool_call)
+
+    step = {"n": 0}
+
+    async def stream_fn(contents, instruction):
+        step["n"] += 1
+        n = step["n"]
+
+        async def _gen():
+            if n == 1:
+                yield SimpleNamespace(
+                    text="",
+                    usage_metadata=SimpleNamespace(prompt_token_count=3, candidates_token_count=2, total_token_count=5),
+                    candidates=[],
+                    function_calls=[SimpleNamespace(name="save_french_note", args={"mistake": "x"}, id="fc-err")],
+                )
+            else:
+                yield SimpleNamespace(
+                    text="Bien.",
+                    usage_metadata=SimpleNamespace(prompt_token_count=4, candidates_token_count=1, total_token_count=5),
+                    candidates=[],
+                    function_calls=None,
+                )
+
+        return _gen()
+
+    chat = chat_mod.ManagedGeminiChat(stream_fn, "system", model="gemini-3.5-flash-lite")
+    session = _session(chat)
+
+    await _run_turn_generation(session, "bonjour", None, _settings(), asyncio.Semaphore(1), lambda s, c: None)
+
+    assert [s["name"] for s in rec.spans] == [
+        "invoke_agent marie",
+        "gen_ai.generate_content",
+        "gen_ai.execute_tool",
+        "gen_ai.generate_content",
+    ]
+    for span in rec.spans:
+        assert observability.GEN_AI_CONVERSATION_ID not in span["attributes"]
+        assert span["status"] == observability.SpanStatus.OK
+    rendered = json.dumps(rec.spans)
+    assert "CA123" not in rendered
+    assert "hmac-boom" not in rendered
+    assert "fc-err" not in rendered

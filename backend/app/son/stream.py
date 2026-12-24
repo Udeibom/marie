@@ -52,6 +52,7 @@ from app.father.tools import (
 )
 from app.main import mask_phone
 from app.observability import (
+    GEN_AI_CONVERSATION_ID,
     GEN_AI_OPERATION_NAME,
     OP_EXECUTE_TOOL,
     OP_INVOKE_AGENT,
@@ -852,6 +853,7 @@ async def _stream_gemini_message(
     *,
     turn_state: dict[str, Any] | None = None,
     tool_call_id_secret: str = "",
+    conversation_id: str | None = None,
 ) -> None:
     pending_input: Any = message
     retried_503 = False
@@ -911,6 +913,8 @@ async def _stream_gemini_message(
             }
             if tool_call_id is not None:
                 tool_attrs["gen_ai.tool.call.id"] = tool_call_id
+            if conversation_id is not None:
+                tool_attrs[GEN_AI_CONVERSATION_ID] = conversation_id
             with start_span(
                 "gen_ai.execute_tool",
                 op=OP_EXECUTE_TOOL,
@@ -978,13 +982,19 @@ async def _run_turn_generation(
         "marie.span.kind": "agent",
         "marie.turn.index": session.turns_count + 1,
     }
+    conversation_id: str | None = None
     call_sid = session.call_sid
     secret = settings.APP_SECRET_KEY
-    if call_sid and secret:
-        turn_attrs["gen_ai.conversation.id"] = conversation_id_from_call_sid(
-            call_sid=call_sid,
-            secret=secret,
-        )
+    if call_sid and secret.strip():
+        try:
+            conversation_id = conversation_id_from_call_sid(
+                call_sid=call_sid,
+                secret=secret,
+            )
+        except Exception:
+            conversation_id = None
+    if conversation_id is not None:
+        turn_attrs[GEN_AI_CONVERSATION_ID] = conversation_id
 
     with start_span("invoke_agent marie", op=OP_INVOKE_AGENT, attributes=turn_attrs) as turn_span:
         # Provide safe request-kind context for model spans created during this turn.
@@ -994,6 +1004,18 @@ async def _run_turn_generation(
             session.gemini_chat.request_kind_provider = lambda rk=request_kind: rk
         if session.gemini_chat is not None and hasattr(session.gemini_chat, "cancel_reason_provider"):
             session.gemini_chat.cancel_reason_provider = lambda: turn_state.get("cancel_reason")
+        chat = session.gemini_chat
+        prev_span_attrs_provider = None
+        our_span_attrs_provider = None
+        if chat is not None and hasattr(chat, "span_attributes_provider"):
+            prev_span_attrs_provider = chat.span_attributes_provider
+            if conversation_id is not None:
+                our_span_attrs_provider = lambda cid=conversation_id: {
+                    GEN_AI_CONVERSATION_ID: cid
+                }
+            else:
+                our_span_attrs_provider = lambda: None
+            chat.span_attributes_provider = our_span_attrs_provider
 
         sender = _BufferedTwilioSender(session.websocket, session.voice_mode)
         sender.on_first_send = lambda: session.mark("first_audio")
@@ -1028,6 +1050,7 @@ async def _run_turn_generation(
                     db,
                     turn_state=turn_state,
                     tool_call_id_secret=settings.APP_SECRET_KEY,
+                    conversation_id=conversation_id,
                 )
             )
             try:
@@ -1185,6 +1208,12 @@ async def _run_turn_generation(
             filler_task.cancel()
             with suppress(asyncio.CancelledError):
                 await filler_task
+            if (
+                chat is not None
+                and our_span_attrs_provider is not None
+                and getattr(chat, "span_attributes_provider", None) is our_span_attrs_provider
+            ):
+                chat.span_attributes_provider = prev_span_attrs_provider
 
 
 async def handle_conversation_socket(
