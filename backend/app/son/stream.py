@@ -930,10 +930,15 @@ async def _stream_gemini_message(
             if (
                 not retried_503
                 and not sender.spoken_parts
-                and sender._pending is None
                 and ("503" in str(exc) or "UNAVAILABLE" in str(exc).upper())
             ):
                 retried_503 = True
+                # Discard unsent buffered text so the retry does not concatenate partial output.
+                sender._pending = None
+                chunker.flush_remainder()
+                undo = getattr(session.gemini_chat, "undo_pending_input", None)
+                if callable(undo):
+                    undo()
                 await asyncio.sleep(0.25)
                 continue
             raise
@@ -1194,6 +1199,8 @@ async def _run_turn_generation(
                 spoken_text = await sender.finish()
                 if not spoken_text and not filler_sent:
                     raise RuntimeError("Empty response from Gemini")
+                if turn_timing is not None:
+                    turn_timing.mark("generation_completed")
 
                 session.consecutive_failures = 0
                 session.turns_count += 1
@@ -1270,6 +1277,8 @@ async def _run_turn_generation(
                     sender.on_first_send = lambda: session.mark("first_audio")
 
                 if session.consecutive_failures >= 3:
+                    if turn_timing is not None:
+                        turn_timing.mark("generation_completed")
                     await sender.send_immediate_standalone(CONSECUTIVE_FAILURE_GOODBYE, is_last=True)
                     session.hangup_after_speech = True
                     await _end_call_cleanly(

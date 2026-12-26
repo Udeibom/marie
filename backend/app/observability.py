@@ -432,17 +432,23 @@ def start_span(
 
     sdk_cm: Any = None
     span: Any = _NULL_SPAN
+    active = False
     try:
-        if not _is_allowed_span_name(name):
-            yield _NULL_SPAN
-            return
-        if not isinstance(op, str) or op not in _ALLOWED_OPS:
-            yield _NULL_SPAN
-            return
-        if _INITIALIZATION_FAILED or not sentry_sdk.is_initialized():
-            yield _NULL_SPAN
-            return
+        active = (
+            _is_allowed_span_name(name)
+            and isinstance(op, str)
+            and op in _ALLOWED_OPS
+            and not _INITIALIZATION_FAILED
+            and bool(sentry_sdk.is_initialized())
+        )
+    except Exception as exc:
+        logger.debug("Sentry span start failed: %s", type(exc).__name__)
+        active = False
+    if not active:
+        yield _NULL_SPAN
+        return
 
+    try:
         span_attributes: dict[str, Any] = {"sentry.op": op}
         if attributes:
             for key, value in attributes.items():

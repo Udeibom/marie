@@ -15,3 +15,5 @@ create table if not exists relationships (
 );
 
 alter table relationships enable row level security;
+
+grant select, insert, update, delete on table public.relationships to service_role;

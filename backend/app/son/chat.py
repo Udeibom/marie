@@ -343,6 +343,16 @@ class ManagedGeminiChat:
         if self._inflight and self._inflight[-1].role == "model" and _has_function_call(self._inflight[-1]):
             self._inflight.pop()
 
+    def undo_pending_input(self) -> None:
+        """Roll back the user/function-response turn added by a failed send before retrying."""
+        if not self._inflight:
+            return
+        last = self._inflight[-1]
+        if _is_user_text(last) or any(
+            part.function_response is not None for part in last.parts or []
+        ):
+            self._inflight.pop()
+
     # ---- bookkeeping ------------------------------------------------------------------------
 
     def _commit_inflight(self) -> None:

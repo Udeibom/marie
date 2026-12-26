@@ -1044,3 +1044,10 @@ def test_sentry_release_falls_back_to_render_git_commit() -> None:
         RENDER_GIT_COMMIT="",
     )
     assert empty.SENTRY_RELEASE == ""
+
+
+def test_disabled_start_span_propagates_body_exception_unchanged() -> None:
+    observability.reset_sentry_for_tests()
+    with pytest.raises(RuntimeError, match="503 UNAVAILABLE"):
+        with start_span("gen_ai.generate_content", op=observability.OP_GENERATE_CONTENT):
+            raise RuntimeError("503 UNAVAILABLE")

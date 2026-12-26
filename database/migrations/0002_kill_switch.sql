@@ -17,3 +17,5 @@ insert into kill_switch (id, enabled) values (1, false)
 on conflict (id) do nothing;
 
 alter table kill_switch enable row level security;
+
+grant select on table public.kill_switch to service_role;

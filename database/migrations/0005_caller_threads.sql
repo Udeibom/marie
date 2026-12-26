@@ -20,3 +20,5 @@ create index if not exists idx_caller_threads_phone_due
   on caller_threads (phone_number, delivered_at, due_at);
 
 alter table caller_threads enable row level security;
+
+grant select, insert, update, delete on table public.caller_threads to service_role;

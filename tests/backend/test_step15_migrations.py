@@ -54,3 +54,23 @@ def test_apply_all_runs_each_file_in_order(monkeypatch, tmp_path: Path) -> None:
     )
     assert applied == ["0001_a.sql", "0002_b.sql"]
     assert result == applied
+
+
+def test_post_init_tables_grant_least_privilege_to_service_role_with_rls_enabled() -> None:
+    checks = {
+        "0002_kill_switch.sql": "grant select on table public.kill_switch to service_role;",
+        "0004_relationships.sql": "grant select, insert, update, delete on table public.relationships to service_role;",
+        "0005_caller_threads.sql": "grant select, insert, update, delete on table public.caller_threads to service_role;",
+    }
+    grants_sql = (REPO_ROOT / "database" / "migrations" / "0006_service_role_grants.sql").read_text(encoding="utf-8").lower()
+    for filename, expected_grant in checks.items():
+        sql = (REPO_ROOT / "database" / "migrations" / filename).read_text(encoding="utf-8").lower()
+        assert "enable row level security" in sql
+        assert "disable row level security" not in sql
+        assert expected_grant in sql
+        assert expected_grant in grants_sql
+        assert "to anon" not in sql
+        assert "to authenticated" not in sql
+    assert "disable row level security" not in grants_sql
+    assert "to anon" not in grants_sql
+    assert "to authenticated" not in grants_sql

@@ -327,3 +327,46 @@ async def test_history_is_trimmed_at_turn_boundaries_without_splitting_tool_pair
         if has_function_call(content):
             assert has_function_response(history[index + 1])
     assert texts(history[0]) == "caller 3" or texts(history[0]) == "caller 2"
+
+
+@pytest.mark.asyncio
+async def test_undo_pending_input_prevents_duplicate_user_text_on_retry() -> None:
+    chat, stream_fn = make_chat([RuntimeError("503 UNAVAILABLE")], [text_chunk("Bonjour!")])
+
+    with pytest.raises(RuntimeError):
+        await drain(await chat.send_message_stream("Salut?"))
+
+    chat.undo_pending_input()
+    await drain(await chat.send_message_stream("Salut?"))
+
+    sent_contents, _ = stream_fn.requests[1]
+    assert roles(sent_contents) == ["user"]
+    assert [p.text for p in sent_contents[0].parts] == ["Salut?"]
+    history = chat.get_history()
+    assert roles(history) == ["user", "model"]
+    assert texts(history[0]) == "Salut?"
+    assert texts(history[1]) == "Bonjour!"
+
+
+@pytest.mark.asyncio
+async def test_undo_pending_input_allows_tool_result_retry_without_runtime_error() -> None:
+    chat, stream_fn = make_chat(
+        [fc_chunk("save_french_note", {"mistake": "x"})],
+        [RuntimeError("503 UNAVAILABLE")],
+        [text_chunk("C'est noté.")],
+    )
+    await drain(await chat.send_message_stream("Comment on dit?"))
+
+    with pytest.raises(RuntimeError):
+        await drain(await chat.send_message_stream(function_response("save_french_note")))
+
+    chat.undo_pending_input()
+    await drain(await chat.send_message_stream(function_response("save_french_note")))
+
+    sent_contents, _ = stream_fn.requests[2]
+    assert roles(sent_contents) == ["user", "model", "user"]
+    assert has_function_call(sent_contents[1])
+    assert has_function_response(sent_contents[2])
+    history = chat.get_history()
+    assert roles(history) == ["user", "model", "user", "model"]
+    assert texts(history[3]) == "C'est noté."

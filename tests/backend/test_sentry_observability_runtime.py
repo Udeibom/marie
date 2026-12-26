@@ -2475,3 +2475,264 @@ async def test_caller_turn_outgoing_sentry_envelope_contains_all_six_attributes(
     assert "secret-bonjour" not in rendered
     assert "Salut." not in rendered
     assert "CA123" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_503_before_any_text_retries_once_and_preserves_history() -> None:
+    attempts = 0
+    seen_contents: list[Any] = []
+
+    async def stream_fn(contents, instruction):
+        nonlocal attempts
+        attempts += 1
+        seen_contents.append(contents)
+
+        async def _gen():
+            if attempts == 1:
+                raise RuntimeError("503 UNAVAILABLE")
+                yield  # pragma: no cover
+            yield SimpleNamespace(text="Coucou!", usage_metadata=None, candidates=[], function_calls=None)
+
+        return _gen()
+
+    chat = chat_mod.ManagedGeminiChat(stream_fn, "system", model="gemini-3.5-flash-lite")
+    session = _session(chat)
+
+    await _run_turn_generation(session, "Allô?", None, _settings(), asyncio.Semaphore(1), lambda s, c: None)
+
+    assert attempts == 2
+    assert session.consecutive_failures == 0
+    assert session.gemini_failures == 0
+    sent_texts = [p.text for p in seen_contents[1][0].parts]
+    assert sent_texts == ["Allô?"]
+    assert "".join(m["token"] for m in session.websocket.sent if m.get("type") == "text") == "Coucou!"
+
+
+@pytest.mark.asyncio
+async def test_503_after_one_buffered_unsent_chunk_retries_and_discards_partial_text() -> None:
+    attempts = 0
+    seen_contents: list[Any] = []
+
+    async def stream_fn(contents, instruction):
+        nonlocal attempts
+        attempts += 1
+        seen_contents.append(contents)
+
+        async def _gen():
+            if attempts == 1:
+                # First sentence is buffered in sender._pending; trailing fragment stays in chunker._buf.
+                yield SimpleNamespace(text="Partial first. trailing", usage_metadata=None, candidates=[], function_calls=None)
+                raise RuntimeError("503 UNAVAILABLE")
+            yield SimpleNamespace(text="Fresh clean reply.", usage_metadata=None, candidates=[], function_calls=None)
+
+        return _gen()
+
+    chat = chat_mod.ManagedGeminiChat(stream_fn, "system", model="gemini-3.5-flash-lite")
+    session = _session(chat)
+
+    await _run_turn_generation(session, "Ça va?", None, _settings(), asyncio.Semaphore(1), lambda s, c: None)
+
+    assert attempts == 2
+    assert session.consecutive_failures == 0
+    assert session.gemini_failures == 0
+    assert [p.text for p in seen_contents[1][0].parts] == ["Ça va?"]
+    spoken = "".join(m["token"] for m in session.websocket.sent if m.get("type") == "text")
+    assert spoken == "Fresh clean reply."
+    assert "Partial" not in spoken
+    assert "trailing" not in spoken
+
+
+@pytest.mark.asyncio
+async def test_503_after_text_reached_twilio_does_not_retry() -> None:
+    attempts = 0
+
+    async def stream_fn(contents, instruction):
+        nonlocal attempts
+        attempts += 1
+
+        async def _gen():
+            # Two sentences: first chunk is sent to Twilio WS, second stays buffered.
+            yield SimpleNamespace(text="First sentence. Second sentence.", usage_metadata=None, candidates=[], function_calls=None)
+            raise RuntimeError("503 UNAVAILABLE")
+
+        return _gen()
+
+    chat = chat_mod.ManagedGeminiChat(stream_fn, "system", model="gemini-3.5-flash-lite")
+    session = _session(chat)
+
+    await _run_turn_generation(session, "Dis-moi.", None, _settings(), asyncio.Semaphore(1), lambda s, c: None)
+
+    assert attempts == 1
+    assert session.consecutive_failures == 1
+    assert session.gemini_failures == 1
+    texts = [m["token"] for m in session.websocket.sent if m.get("type") == "text"]
+    assert texts[0].startswith("First sentence.")
+    assert texts[-1] == stream_mod.FALLBACK_LINES[0]
+
+
+@pytest.mark.asyncio
+async def test_503_second_failure_exhausts_retry_and_sends_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rec = SpanRecorder()
+    monkeypatch.setattr(observability.sentry_sdk, "is_initialized", lambda: True)
+    monkeypatch.setattr(observability.sentry_sdk, "start_span", rec.start_span)
+    attempts = 0
+
+    async def stream_fn(contents, instruction):
+        nonlocal attempts
+        attempts += 1
+
+        async def _gen():
+            yield SimpleNamespace(text="Buffered start.", usage_metadata=None, candidates=[], function_calls=None)
+            raise RuntimeError("503 UNAVAILABLE")
+
+        return _gen()
+
+    chat = chat_mod.ManagedGeminiChat(stream_fn, "system", model="gemini-3.5-flash-lite")
+    session = _session(chat)
+    timing = stream_mod.TurnTiming(turn_index=1, caller_prompt_received=1.0)
+
+    await _run_turn_generation(
+        session,
+        "Hello?",
+        None,
+        _settings(),
+        asyncio.Semaphore(1),
+        lambda s, c: None,
+        turn_timing=timing,
+        turn_index=1,
+    )
+
+    assert attempts == 2
+    assert session.consecutive_failures == 1
+    assert session.gemini_failures == 1
+    texts = [m["token"] for m in session.websocket.sent if m.get("type") == "text"]
+    assert texts == [stream_mod.FALLBACK_LINES[0]]
+    turn_span = [s for s in rec.spans if s["name"] == "marie.caller_turn"][0]
+    assert turn_span["attributes"]["marie.turn.outcome"] == "failed"
+    assert turn_span["status"] == observability.SpanStatus.ERROR
+
+
+@pytest.mark.asyncio
+async def test_503_on_tool_result_with_buffered_chunk_retries_without_losing_pair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_execute_tool_call(
+        name, args, ctx, db, *, defer_persistence=False, persistence_parent_span=None
+    ):
+        return SimpleNamespace(model_dump=lambda: {"ok": True}, ok=True)
+
+    monkeypatch.setattr(stream_mod, "execute_tool_call", fake_execute_tool_call)
+    step = 0
+
+    async def stream_fn(contents, instruction):
+        nonlocal step
+        step += 1
+        current = step
+
+        async def _gen():
+            if current == 1:
+                yield SimpleNamespace(
+                    text="",
+                    usage_metadata=None,
+                    candidates=[],
+                    function_calls=[SimpleNamespace(name="save_french_note", args={"mistake": "x"}, id="fc-retry")],
+                )
+            elif current == 2:
+                yield SimpleNamespace(text="Old partial.", usage_metadata=None, candidates=[], function_calls=None)
+                raise RuntimeError("503 UNAVAILABLE")
+            else:
+                yield SimpleNamespace(text="Noté proprement.", usage_metadata=None, candidates=[], function_calls=None)
+
+        return _gen()
+
+    chat = chat_mod.ManagedGeminiChat(stream_fn, "system", model="gemini-3.5-flash-lite")
+    session = _session(chat)
+
+    await _run_turn_generation(session, "Comment?", None, _settings(), asyncio.Semaphore(1), lambda s, c: None)
+
+    assert step == 3
+    assert session.gemini_failures == 0
+    spoken = "".join(m["token"] for m in session.websocket.sent if m.get("type") == "text")
+    assert spoken == "Noté proprement."
+    assert "Old partial" not in spoken
+
+
+@pytest.mark.asyncio
+async def test_turn_generation_duration_excludes_end_call_hangup_and_finalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rec = SpanRecorder()
+    monkeypatch.setattr(observability.sentry_sdk, "is_initialized", lambda: True)
+    monkeypatch.setattr(observability.sentry_sdk, "start_span", rec.start_span)
+
+    async def fake_execute_tool_call(
+        name, args, ctx, db, *, defer_persistence=False, persistence_parent_span=None
+    ):
+        ctx.hangup_after_speech = True
+        return SimpleNamespace(model_dump=lambda: {"ok": True}, ok=True)
+
+    monkeypatch.setattr(stream_mod, "execute_tool_call", fake_execute_tool_call)
+
+    clock = {"t": 100.0}
+
+    def fake_monotonic() -> float:
+        return clock["t"]
+
+    monkeypatch.setattr(stream_mod.time, "monotonic", fake_monotonic)
+
+    async def fake_end_call_cleanly(*args, **kwargs) -> None:
+        clock["t"] += 8.6
+
+    async def fake_finalize_session(*args, **kwargs) -> None:
+        clock["t"] += 2.4
+
+    monkeypatch.setattr(stream_mod, "_end_call_cleanly", fake_end_call_cleanly)
+    monkeypatch.setattr(stream_mod, "_finalize_session", fake_finalize_session)
+
+    step = 0
+
+    async def stream_fn(contents, instruction):
+        nonlocal step
+        step += 1
+        current = step
+
+        async def _gen():
+            if current == 1:
+                clock["t"] += 0.5
+                yield SimpleNamespace(
+                    text="",
+                    usage_metadata=None,
+                    candidates=[],
+                    function_calls=[SimpleNamespace(name="end_call", args={"reason": "bye"}, id="fc-bye")],
+                )
+            else:
+                clock["t"] += 0.3
+                yield SimpleNamespace(text="À bientôt!", usage_metadata=None, candidates=[], function_calls=None)
+
+        return _gen()
+
+    chat = chat_mod.ManagedGeminiChat(stream_fn, "system", model="gemini-3.5-flash-lite")
+    session = _session(chat)
+    timing = stream_mod.TurnTiming(turn_index=14, caller_prompt_received=clock["t"])
+    session.turn_timings[14] = timing
+
+    await _run_turn_generation(
+        session,
+        "Bye!",
+        None,
+        _settings(),
+        asyncio.Semaphore(1),
+        lambda s, c: None,
+        turn_timing=timing,
+        turn_index=14,
+    )
+
+    turn_span = [s for s in rec.spans if s["name"] == "marie.caller_turn"][0]
+    assert turn_span["attributes"]["marie.turn.index"] == 14
+    assert turn_span["attributes"]["marie.turn_generation_duration_ms"] == 800
+    assert timing.generation_completed == pytest.approx(100.8)
+    assert clock["t"] == pytest.approx(111.8)
+    assert turn_span["attributes"]["marie.turn.outcome"] == "completed"
+    assert turn_span["status"] == observability.SpanStatus.OK
