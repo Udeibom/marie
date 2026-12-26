@@ -45,6 +45,7 @@ OP_INVOKE_AGENT = "gen_ai.invoke_agent"
 OP_GENERATE_CONTENT = "gen_ai.generate_content"
 OP_EXECUTE_TOOL = "gen_ai.execute_tool"
 OP_PERSISTENCE_OUTCOME = "marie.persistence.outcome"
+OP_CALLER_TURN = "marie.caller_turn"
 PERSISTENCE_FINALIZE_TIMEOUT_MARKER = "marie_persistence_finalize_timeout"
 
 TOOL_STATUS_ACCEPTED = "accepted"
@@ -99,7 +100,7 @@ _ALLOWED_PERSISTENCE_STATUSES = frozenset(
 _ALLOWED_PERSISTENCE_KINDS = frozenset(
     {"french_note", "caller_fact", "advice"}
 )
-_ALLOWED_SPAN_KINDS = frozenset({"agent", "model", "tool", "persistence", "noop"})
+_ALLOWED_SPAN_KINDS = frozenset({"agent", "model", "tool", "persistence", "noop", "turn"})
 _ALLOWED_REQUEST_KINDS = frozenset({"initial", "tool_result", "continuation"})
 _ALLOWED_TURN_OUTCOMES = frozenset({"completed", "interrupted", "timeout", "failed"})
 
@@ -109,6 +110,7 @@ _ALLOWED_SPAN_NAMES = frozenset(
         "gen_ai.generate_content",
         "gen_ai.execute_tool",
         "marie.persistence.outcome",
+        "marie.caller_turn",
         "noop",
     }
 )
@@ -119,6 +121,7 @@ _ALLOWED_OPS = frozenset(
         OP_GENERATE_CONTENT,
         OP_EXECUTE_TOOL,
         OP_PERSISTENCE_OUTCOME,
+        OP_CALLER_TURN,
     }
 )
 # gen_ai.operation.name values are a separate GenAI semantic attribute.
@@ -154,6 +157,11 @@ _ALLOWED_ATTRIBUTE_KEYS = frozenset(
         "marie.turn.has_tool_call",
         "marie.turn.has_text",
         "marie.turn.outcome",
+        "marie.prompt_to_agent_start_ms",
+        "marie.prompt_to_first_model_token_ms",
+        "marie.first_token_to_first_response_frame_ms",
+        "marie.prompt_to_first_response_frame_ms",
+        "marie.turn_generation_duration_ms",
     }
 )
 
@@ -267,6 +275,11 @@ def _sanitize_attribute(key: str, value: Any) -> tuple[str, Any] | None:
         GEN_AI_USAGE_TOTAL_TOKENS,
         GEN_AI_USAGE_CACHED_INPUT_TOKENS,
         GEN_AI_USAGE_REASONING_OUTPUT_TOKENS,
+        "marie.prompt_to_agent_start_ms",
+        "marie.prompt_to_first_model_token_ms",
+        "marie.first_token_to_first_response_frame_ms",
+        "marie.prompt_to_first_response_frame_ms",
+        "marie.turn_generation_duration_ms",
     }:
         return (key, value) if _is_non_negative_int(value) else None
     return None

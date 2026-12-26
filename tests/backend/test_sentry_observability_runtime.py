@@ -134,6 +134,11 @@ def _session(chat: Any) -> CallSession:
     return s
 
 
+def _session_with_timing(chat: Any) -> CallSession:
+    s = _session(chat)
+    return s
+
+
 @pytest.fixture(autouse=True)
 def _reset_sentry_state():
     observability.reset_sentry_for_tests()
@@ -2185,3 +2190,212 @@ async def test_hmac_failure_omits_conversation_id_without_raw_call_sid_fallback(
     assert "CA123" not in rendered
     assert "hmac-boom" not in rendered
     assert "fc-err" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_caller_turn_span_has_independent_timing_and_attrs(monkeypatch: pytest.MonkeyPatch) -> None:
+    rec = SpanRecorder()
+    monkeypatch.setattr(observability.sentry_sdk, "is_initialized", lambda: True)
+    monkeypatch.setattr(observability.sentry_sdk, "start_span", rec.start_span)
+
+    async def stream_fn(contents, instruction):
+        async def _gen():
+            yield SimpleNamespace(text="Salut.", usage_metadata=None, candidates=[], function_calls=None)
+        return _gen()
+
+    chat = chat_mod.ManagedGeminiChat(stream_fn, "system", model="gemini-3.5-flash-lite")
+    session = _session(chat)
+    timing = stream_mod.TurnTiming(turn_index=1, caller_prompt_received=100.0)
+    session.turn_timings[1] = timing
+
+    # deterministic monotonic clock for timing marks
+    ticks = iter([100.2, 100.5, 100.8, 101.0, 101.2, 101.4, 101.6, 101.8, 102.0, 102.2, 102.4])
+    monkeypatch.setattr(stream_mod.time, "monotonic", lambda: next(ticks, 102.4))
+
+    await _run_turn_generation(
+        session,
+        "bonjour",
+        None,
+        _settings(),
+        asyncio.Semaphore(1),
+        lambda s, c: None,
+        turn_timing=timing,
+        turn_index=1,
+    )
+
+    turn_span = [s for s in rec.spans if s["name"] == "marie.caller_turn"][0]
+    agent_span = [s for s in rec.spans if s["name"] == "invoke_agent marie"][0]
+    assert turn_span["parent"] is None
+    assert agent_span["parent"] == "marie.caller_turn"
+    assert turn_span["attributes"]["gen_ai.conversation.id"] == agent_span["attributes"]["gen_ai.conversation.id"]
+    assert turn_span["attributes"]["marie.turn.index"] == 1
+    assert turn_span["attributes"]["marie.turn.outcome"] == "completed"
+    # durations are present and non-negative; exact values depend on monotonic call order
+    for key in [
+        "marie.prompt_to_agent_start_ms",
+        "marie.prompt_to_first_model_token_ms",
+        "marie.first_token_to_first_response_frame_ms",
+        "marie.prompt_to_first_response_frame_ms",
+        "marie.turn_generation_duration_ms",
+    ]:
+        assert isinstance(turn_span["attributes"][key], int)
+        assert turn_span["attributes"][key] >= 0
+    assert turn_span["attributes"]["marie.prompt_to_first_response_frame_ms"] >= turn_span["attributes"]["marie.prompt_to_first_model_token_ms"]
+    rendered = json.dumps(rec.spans)
+    assert "bonjour" not in rendered
+    assert "Salut." not in rendered
+    assert "+33123456789" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_caller_turn_span_missing_milestones_does_not_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+    rec = SpanRecorder()
+    monkeypatch.setattr(observability.sentry_sdk, "is_initialized", lambda: True)
+    monkeypatch.setattr(observability.sentry_sdk, "start_span", rec.start_span)
+
+    async def stream_fn(contents, instruction):
+        async def _gen():
+            # no text delta => no first_model_token / no first_response_frame_sent
+            if False:
+                yield None
+        return _gen()
+
+    chat = chat_mod.ManagedGeminiChat(stream_fn, "system", model="gemini-3.5-flash-lite")
+    session = _session(chat)
+    timing = stream_mod.TurnTiming(turn_index=2, caller_prompt_received=200.0)
+    # Deterministic monotonic clock; never goes backwards.
+    ticks = iter([200.5, 200.6, 200.7, 200.8, 200.9, 201.0])
+    monkeypatch.setattr(stream_mod.time, "monotonic", lambda: next(ticks, 201.0))
+
+    await _run_turn_generation(
+        session,
+        "hello",
+        None,
+        _settings(),
+        asyncio.Semaphore(1),
+        lambda s, c: None,
+        turn_timing=timing,
+        turn_index=2,
+    )
+
+    turn_span = [s for s in rec.spans if s["name"] == "marie.caller_turn"][0]
+    # no model token => token-derived metrics must be absent (no misleading values)
+    assert "marie.prompt_to_first_model_token_ms" not in turn_span["attributes"]
+    assert "marie.first_token_to_first_response_frame_ms" not in turn_span["attributes"]
+    # Fallback frame is not Gemini-generated response text, so no per-turn first-response milestone.
+    assert "marie.prompt_to_first_response_frame_ms" not in turn_span["attributes"]
+    assert timing.first_response_frame_sent is None
+    # generation completed still recorded
+    assert "marie.turn_generation_duration_ms" in turn_span["attributes"]
+    assert turn_span["attributes"]["marie.turn.outcome"] == "failed"
+    assert turn_span["status"] == observability.SpanStatus.ERROR
+
+
+@pytest.mark.asyncio
+async def test_fallback_frame_does_not_mark_per_turn_first_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    rec = SpanRecorder()
+    monkeypatch.setattr(observability.sentry_sdk, "is_initialized", lambda: True)
+    monkeypatch.setattr(observability.sentry_sdk, "start_span", rec.start_span)
+
+    async def stream_fn(contents, instruction):
+        async def _gen():
+            raise RuntimeError("boom")
+            yield  # pragma: no cover
+        return _gen()
+
+    chat = chat_mod.ManagedGeminiChat(stream_fn, "system", model="gemini-3.5-flash-lite")
+    session = _session(chat)
+    timing = stream_mod.TurnTiming(turn_index=1, caller_prompt_received=10.0)
+    ticks = iter([10.1, 10.2, 10.3, 10.4, 10.5, 10.6])
+    monkeypatch.setattr(stream_mod.time, "monotonic", lambda: next(ticks, 10.6))
+
+    await _run_turn_generation(session, "hello", None, _settings(), asyncio.Semaphore(1), lambda s, c: None, turn_timing=timing, turn_index=1)
+
+    turn_span = [s for s in rec.spans if s["name"] == "marie.caller_turn"][0]
+    assert timing.first_model_token is None
+    assert timing.first_response_frame_sent is None
+    assert "marie.prompt_to_first_response_frame_ms" not in turn_span["attributes"]
+    assert turn_span["attributes"]["marie.turn.outcome"] == "failed"
+    # Call-level marker may be set by fallback send for legacy logging semantics.
+    assert session.timings.get("first_audio") is not None
+
+
+
+@pytest.mark.asyncio
+async def test_multiple_caller_turns_get_independent_contexts_same_conversation(monkeypatch: pytest.MonkeyPatch) -> None:
+    rec = SpanRecorder()
+    monkeypatch.setattr(observability.sentry_sdk, "is_initialized", lambda: True)
+    monkeypatch.setattr(observability.sentry_sdk, "start_span", rec.start_span)
+
+    async def stream_fn(contents, instruction):
+        async def _gen():
+            yield SimpleNamespace(text="ok", usage_metadata=None, candidates=[], function_calls=None)
+        return _gen()
+
+    chat = chat_mod.ManagedGeminiChat(stream_fn, "system", model="gemini-3.5-flash-lite")
+    session = _session(chat)
+
+    t1 = stream_mod.TurnTiming(turn_index=1, caller_prompt_received=10.0)
+    t2 = stream_mod.TurnTiming(turn_index=2, caller_prompt_received=20.0)
+    session.turn_timings[1] = t1
+    session.turn_timings[2] = t2
+
+    seq = iter([10.1, 10.2, 10.3, 10.4, 10.5, 10.6, 10.7, 10.8, 20.1, 20.2, 20.3, 20.4, 20.5, 20.6, 20.7, 20.8])
+    monkeypatch.setattr(stream_mod.time, "monotonic", lambda: next(seq, 20.8))
+
+    await _run_turn_generation(session, "first", None, _settings(), asyncio.Semaphore(1), lambda s, c: None, turn_timing=t1, turn_index=1)
+    # simulate normal post-turn state
+    session.history.append({"role": "caller", "text": "first"})
+    session.history.append({"role": "assistant", "text": "ok"})
+    await _run_turn_generation(session, "second", None, _settings(), asyncio.Semaphore(1), lambda s, c: None, turn_timing=t2, turn_index=2)
+
+    turn_spans = [s for s in rec.spans if s["name"] == "marie.caller_turn"]
+    assert len(turn_spans) == 2
+    assert turn_spans[0]["attributes"]["marie.turn.index"] == 1
+    assert turn_spans[1]["attributes"]["marie.turn.index"] == 2
+    assert turn_spans[0]["attributes"]["gen_ai.conversation.id"] == turn_spans[1]["attributes"]["gen_ai.conversation.id"]
+    assert turn_spans[0]["attributes"]["gen_ai.conversation.id"] != "CA123"
+    # independent contexts: no shared mutation / no reuse
+    assert t1 is not t2
+    assert t1.agent_turn_started != t2.agent_turn_started
+    assert t1.first_model_token != t2.first_model_token
+    assert t1.generation_completed != t2.generation_completed
+    assert t1.caller_prompt_received == 10.0
+    assert t2.caller_prompt_received == 20.0
+
+
+@pytest.mark.asyncio
+async def test_caller_turn_span_interrupted_preserves_cancel_and_no_prompt_leak(monkeypatch: pytest.MonkeyPatch) -> None:
+    rec = SpanRecorder()
+    monkeypatch.setattr(observability.sentry_sdk, "is_initialized", lambda: True)
+    monkeypatch.setattr(observability.sentry_sdk, "start_span", rec.start_span)
+
+    async def stream_fn(contents, instruction):
+        async def _gen():
+            await asyncio.sleep(10)
+            yield SimpleNamespace(text="never", usage_metadata=None, candidates=[], function_calls=None)
+        return _gen()
+
+    chat = chat_mod.ManagedGeminiChat(stream_fn, "system", model="gemini-3.5-flash-lite")
+    session = _session(chat)
+    timing = stream_mod.TurnTiming(turn_index=1, caller_prompt_received=50.0)
+    session.turn_timings[1] = timing
+    ticks = iter([50.1, 50.2, 50.3, 50.4, 50.5, 50.6])
+    monkeypatch.setattr(stream_mod.time, "monotonic", lambda: next(ticks, 50.6))
+    task = asyncio.create_task(
+        _run_turn_generation(session, "secret prompt", None, _settings(), asyncio.Semaphore(1), lambda s, c: None, turn_timing=timing, turn_index=1)
+    )
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    turn_span = [s for s in rec.spans if s["name"] == "marie.caller_turn"][0]
+    agent_span = [s for s in rec.spans if s["name"] == "invoke_agent marie"][0]
+    assert turn_span["attributes"]["marie.turn.outcome"] == "interrupted"
+    assert turn_span["status"] == observability.SpanStatus.OK
+    assert agent_span["attributes"]["marie.turn.outcome"] == "interrupted"
+    assert "marie.turn_generation_duration_ms" in turn_span["attributes"]
+    rendered = json.dumps(rec.spans)
+    assert "secret prompt" not in rendered
+    assert "+33123456789" not in rendered
