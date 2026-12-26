@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     SENTRY_DSN: str = ""
     SENTRY_ENVIRONMENT: str = ""
     SENTRY_RELEASE: str = ""
+    RENDER_GIT_COMMIT: str = ""
     SENTRY_TRACES_SAMPLE_RATE: float = Field(default=0.0, ge=0.0, le=1.0)
 
     TWILIO_ACCOUNT_SID: str = ""
@@ -81,6 +82,11 @@ class Settings(BaseSettings):
     def _normalize_and_validate(self) -> "Settings":
         self.PUBLIC_BASE_URL = self.PUBLIC_BASE_URL.strip().rstrip("/")
         self.PUBLIC_HOST = self.PUBLIC_HOST.strip()
+        self.SENTRY_RELEASE = self.SENTRY_RELEASE.strip()
+        self.RENDER_GIT_COMMIT = self.RENDER_GIT_COMMIT.strip()
+
+        if not self.SENTRY_RELEASE and self.RENDER_GIT_COMMIT:
+            self.SENTRY_RELEASE = self.RENDER_GIT_COMMIT
 
         if self.APP_ENV != "production" and not self.PUBLIC_BASE_URL:
             self.PUBLIC_BASE_URL = "http://localhost:8000"

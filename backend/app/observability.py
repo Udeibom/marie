@@ -158,8 +158,8 @@ _ALLOWED_ATTRIBUTE_KEYS = frozenset(
         "marie.turn.has_text",
         "marie.turn.outcome",
         "marie.prompt_to_agent_start_ms",
-        "marie.prompt_to_first_model_token_ms",
-        "marie.first_token_to_first_response_frame_ms",
+        "marie.prompt_to_first_model_output_ms",
+        "marie.first_model_output_to_first_response_frame_ms",
         "marie.prompt_to_first_response_frame_ms",
         "marie.turn_generation_duration_ms",
     }
@@ -276,8 +276,8 @@ def _sanitize_attribute(key: str, value: Any) -> tuple[str, Any] | None:
         GEN_AI_USAGE_CACHED_INPUT_TOKENS,
         GEN_AI_USAGE_REASONING_OUTPUT_TOKENS,
         "marie.prompt_to_agent_start_ms",
-        "marie.prompt_to_first_model_token_ms",
-        "marie.first_token_to_first_response_frame_ms",
+        "marie.prompt_to_first_model_output_ms",
+        "marie.first_model_output_to_first_response_frame_ms",
         "marie.prompt_to_first_response_frame_ms",
         "marie.turn_generation_duration_ms",
     }:

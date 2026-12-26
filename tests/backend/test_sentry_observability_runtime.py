@@ -2233,14 +2233,14 @@ async def test_caller_turn_span_has_independent_timing_and_attrs(monkeypatch: py
     # durations are present and non-negative; exact values depend on monotonic call order
     for key in [
         "marie.prompt_to_agent_start_ms",
-        "marie.prompt_to_first_model_token_ms",
-        "marie.first_token_to_first_response_frame_ms",
+        "marie.prompt_to_first_model_output_ms",
+        "marie.first_model_output_to_first_response_frame_ms",
         "marie.prompt_to_first_response_frame_ms",
         "marie.turn_generation_duration_ms",
     ]:
         assert isinstance(turn_span["attributes"][key], int)
         assert turn_span["attributes"][key] >= 0
-    assert turn_span["attributes"]["marie.prompt_to_first_response_frame_ms"] >= turn_span["attributes"]["marie.prompt_to_first_model_token_ms"]
+    assert turn_span["attributes"]["marie.prompt_to_first_response_frame_ms"] >= turn_span["attributes"]["marie.prompt_to_first_model_output_ms"]
     rendered = json.dumps(rec.spans)
     assert "bonjour" not in rendered
     assert "Salut." not in rendered
@@ -2280,8 +2280,8 @@ async def test_caller_turn_span_missing_milestones_does_not_crash(monkeypatch: p
 
     turn_span = [s for s in rec.spans if s["name"] == "marie.caller_turn"][0]
     # no model token => token-derived metrics must be absent (no misleading values)
-    assert "marie.prompt_to_first_model_token_ms" not in turn_span["attributes"]
-    assert "marie.first_token_to_first_response_frame_ms" not in turn_span["attributes"]
+    assert "marie.prompt_to_first_model_output_ms" not in turn_span["attributes"]
+    assert "marie.first_model_output_to_first_response_frame_ms" not in turn_span["attributes"]
     # Fallback frame is not Gemini-generated response text, so no per-turn first-response milestone.
     assert "marie.prompt_to_first_response_frame_ms" not in turn_span["attributes"]
     assert timing.first_response_frame_sent is None
@@ -2399,3 +2399,79 @@ async def test_caller_turn_span_interrupted_preserves_cancel_and_no_prompt_leak(
     rendered = json.dumps(rec.spans)
     assert "secret prompt" not in rendered
     assert "+33123456789" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_caller_turn_outgoing_sentry_envelope_contains_all_six_attributes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_items: list[dict[str, Any]] = []
+
+    class DummyTransport(observability.sentry_sdk.Transport):
+        def capture_envelope(self, envelope: Any) -> None:
+            for item in envelope.items:
+                if item.type == "span":
+                    captured_items.extend(item.payload.json.get("items", []))
+
+        def flush(self, timeout: float | None = None, callback: Any = None) -> None:
+            return None
+
+    observability.sentry_sdk.init(
+        dsn="https://public@example.invalid/1",
+        traces_sample_rate=1.0,
+        auto_enabling_integrations=False,
+        default_integrations=False,
+        integrations=[],
+        transport=DummyTransport(),
+        max_request_body_size="never",
+    )
+    monkeypatch.setattr(observability, "_INITIALIZED", True)
+    monkeypatch.setattr(observability, "_INITIALIZATION_FAILED", False)
+
+    async def stream_fn(contents, instruction):
+        async def _gen():
+            yield SimpleNamespace(text="Salut.", usage_metadata=None, candidates=[], function_calls=None)
+
+        return _gen()
+
+    chat = chat_mod.ManagedGeminiChat(stream_fn, "system", model="gemini-3.5-flash-lite")
+    session = _session(chat)
+    timing = stream_mod.TurnTiming(turn_index=3, caller_prompt_received=100.0)
+    session.turn_timings[3] = timing
+    ticks = iter([100.1, 100.3, 100.5, 100.7, 100.9, 101.1, 101.3])
+    monkeypatch.setattr(stream_mod.time, "monotonic", lambda: next(ticks, 101.3))
+
+    await _run_turn_generation(
+        session,
+        "secret-bonjour",
+        None,
+        _settings(),
+        asyncio.Semaphore(1),
+        lambda s, c: None,
+        turn_timing=timing,
+        turn_index=3,
+    )
+    observability.sentry_sdk.flush()
+
+    turn_items = [item for item in captured_items if item.get("name") == "marie.caller_turn"]
+    assert len(turn_items) == 1
+    attrs = turn_items[0]["attributes"]
+    expected_keys = (
+        "marie.turn.index",
+        "marie.prompt_to_agent_start_ms",
+        "marie.prompt_to_first_model_output_ms",
+        "marie.first_model_output_to_first_response_frame_ms",
+        "marie.prompt_to_first_response_frame_ms",
+        "marie.turn_generation_duration_ms",
+    )
+    for key in expected_keys:
+        assert key in attrs, f"Missing outgoing attribute: {key}"
+        assert attrs[key]["type"] == "integer"
+        assert isinstance(attrs[key]["value"], int)
+        assert attrs[key]["value"] >= 0
+    assert attrs["marie.turn.index"]["value"] == 3
+    assert attrs["marie.turn.outcome"] == {"value": "completed", "type": "string"}
+    rendered = json.dumps(captured_items)
+    assert "secret-bonjour" not in rendered
+    assert "Salut." not in rendered
+    assert "CA123" not in rendered

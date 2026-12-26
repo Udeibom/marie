@@ -297,8 +297,8 @@ class TurnTiming:
         attrs: dict[str, int] = {}
         mapping = {
             "marie.prompt_to_agent_start_ms": (self.caller_prompt_received, self.agent_turn_started),
-            "marie.prompt_to_first_model_token_ms": (self.caller_prompt_received, self.first_model_token),
-            "marie.first_token_to_first_response_frame_ms": (self.first_model_token, self.first_response_frame_sent),
+            "marie.prompt_to_first_model_output_ms": (self.caller_prompt_received, self.first_model_token),
+            "marie.first_model_output_to_first_response_frame_ms": (self.first_model_token, self.first_response_frame_sent),
             "marie.prompt_to_first_response_frame_ms": (self.caller_prompt_received, self.first_response_frame_sent),
             "marie.turn_generation_duration_ms": (self.agent_turn_started, self.generation_completed),
         }

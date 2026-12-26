@@ -1016,3 +1016,31 @@ def test_initialization_does_not_suppress_base_exception(
 
     assert observability._INITIALIZED is False
     assert observability._INITIALIZATION_FAILED is False
+
+
+def test_sentry_release_falls_back_to_render_git_commit() -> None:
+    from app.config import Settings
+
+    fallback = Settings(
+        _env_file=None,
+        APP_ENV="development",
+        SENTRY_RELEASE="   ",
+        RENDER_GIT_COMMIT="  e20c332d32a0001458d9e01b26827092334468a5  ",
+    )
+    assert fallback.SENTRY_RELEASE == "e20c332d32a0001458d9e01b26827092334468a5"
+
+    explicit = Settings(
+        _env_file=None,
+        APP_ENV="development",
+        SENTRY_RELEASE="  custom-release-1  ",
+        RENDER_GIT_COMMIT="e20c332d32a0001458d9e01b26827092334468a5",
+    )
+    assert explicit.SENTRY_RELEASE == "custom-release-1"
+
+    empty = Settings(
+        _env_file=None,
+        APP_ENV="development",
+        SENTRY_RELEASE="",
+        RENDER_GIT_COMMIT="",
+    )
+    assert empty.SENTRY_RELEASE == ""
